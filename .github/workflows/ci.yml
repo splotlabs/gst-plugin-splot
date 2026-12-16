@@ -30,7 +30,7 @@ jobs:
       - name: Install GStreamer
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
       - name: Install Rust
         run: rustup show active-toolchain || rustup toolchain install
@@ -46,6 +46,8 @@ jobs:
             only=(--locked --no-default-features --features "$feature")
             cargo clippy "${only[@]}" --all-targets -- -D warnings
             cargo test "${only[@]}" --test features
+            cargo build "${only[@]}"
+            GST_PLUGIN_PATH_1_0="$PWD/target/debug" gst-inspect-1.0 splot
           done
       - name: Check that one function does not bring the others
         run: |

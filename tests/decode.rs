@@ -474,9 +474,8 @@ fn the_latency_starts_again_and_needs_no_frame_rate() {
         samples(&pipeline, &appsink(&pipeline, "sink"));
         let decoder = decoder.downcast_ref::<gst_video::VideoDecoder>().unwrap();
         assert_eq!(decoder.latency().0.mseconds(), expected);
-        pipeline.set_state(gst::State::Ready).unwrap();
+        pipeline.set_state(gst::State::Null).unwrap();
     }
-    pipeline.set_state(gst::State::Null).unwrap();
 }
 
 #[test]

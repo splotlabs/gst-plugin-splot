@@ -319,7 +319,13 @@ fn files_play_as_in_the_rust_decoder() {
             .into_iter()
             .map(|(_, shown)| shown)
             .collect();
-        for elements in [&format!("{parser} ! splotdec"), "decodebin", "decodebin3"] {
+        let direct = format!("{parser} ! splotdec");
+        let mut players = vec![&*direct, "decodebin"];
+        // Before 1.26, decodebin3 can lose the end of a stream that is shorter than its queue.
+        if gst::version() >= (1, 26, 0, 0) {
+            players.push("decodebin3");
+        }
+        for elements in players {
             let output = collect(&format!("{file} ! {elements}"));
             let output: Vec<_> = output.iter().map(sample_shown).collect();
             assert!(

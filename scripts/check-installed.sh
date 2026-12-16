@@ -44,7 +44,7 @@ inspect splot "Name  *splot" "Version  *$version" "Filename.*$(basename "$work")
 inspect splotparse "stream-format: annexb" "alignment: { (string)none, (string)tu }" \
     "alignment: tu" "parsed: true"
 inspect splotdec "stream-format: annexb" "alignment: tu"
-inspect splotenc "stream-format: annexb" "alignment: tu"
+inspect splotenc "stream-format: annexb" "alignment: tu" "low-delay  *:" "Integer. Range: 0 - 10"
 
 source=(videotestsrc num-buffers=60 ! "video/x-raw,format=I420,width=640,height=360,framerate=30/1")
 all_pictures=$((60 * 640 * 360 * 3 / 2))
@@ -63,5 +63,6 @@ run filesrc location=tests/fixtures/syn-tip-422-optflow-10bit-132x100-q160.ivf !
 if grep -q splotvalidate <(limited gst-inspect-1.0 splot); then
     run filesrc location="$work/test.av2" ! splotparse ! \
         splotvalidate strict=true fail-on-error=true ! fakesink
+    run "${source[@]}" ! splotenc preset=10 ! splotvalidate fail-on-error=true ! fakesink
 fi
 echo "The plugin works."

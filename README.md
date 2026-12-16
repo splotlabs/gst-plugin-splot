@@ -115,6 +115,9 @@ gst-launch-1.0 filesrc location=test.av2 ! decodebin ! videoconvert ! autovideos
 gst-discoverer-1.0 -v test.av2
 ```
 
+Before GStreamer 1.26, `decodebin3` can lose the end of a file with few units, and the pipeline
+then does not stop. `decodebin` does not have this defect.
+
 For an IVF file, `gst-discoverer-1.0` shows `video/x-av2-ivf` as a video stream of size 0, and the
 AV2 stream in it with the correct properties.
 
@@ -122,6 +125,12 @@ Check a stream (with the `validator` feature). `-m` prints the messages:
 
 ```bash
 gst-launch-1.0 -m filesrc location=test.av2 ! splotparse ! splotvalidate ! fakesink
+```
+
+Check the output of the encoder. The pipeline stops at the first error:
+
+```bash
+gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! splotenc ! splotvalidate fail-on-error=true ! fakesink
 ```
 
 A computer without a display can use `fakesink` in place of `videoconvert ! autovideosink`, and
@@ -138,10 +147,13 @@ Accepts data that starts and ends at any position, or complete units. Each outpu
 temporal unit. The caps contain the size, the bit depth and the chroma format, and the frame rate
 and the colors if the stream has them. An aligned unit goes out before the next one arrives.
 
-- A raw stream has no timestamps. When it also has no frame rate, give the rate:
+- A raw stream has no timestamps. The first unit gets the decoding timestamp 0, and the decoder
+  counts from there with the frame rate. When the stream has no frame rate, give the rate:
   `filesrc location=test.av2 ! video/x-av2,stream-format=annexb,alignment=none,framerate=30/1 ! splotparse`.
 - Timestamps from upstream stay unchanged, with one exception. When two buffers in sequence have
-  the same timestamp, the second unit has none. Before GStreamer 1.28 the output has no duration.
+  the same timestamp, the second unit has none.
+- When one buffer contains several units, the first one has its timestamps and no unit has its
+  duration. Before GStreamer 1.28 no unit has a duration.
 - The buffer offset is the position of the unit in the input of the element.
 - A raw file seeks only to its start. Use a container with timestamps for other positions.
 - An incomplete unit at the end of the stream gives a warning and no output. A unit larger than
@@ -176,9 +188,15 @@ Accepts the formats of `splotdec`. Each output buffer is the temporal unit of on
 - `rate-control` selects `constant-qp`, `crf`, `capped-crf`, `vbr` or `cbr`, and `qp`, `crf`,
   `bitrate`, `buffer` and `initial-buffer` are its values.
 - The encoder reads pictures in advance, and the latency query gives their number. `lookahead`
-  sets that number. `low-delay=true` gives each unit before the next picture arrives.
+  sets that number. A value below the mini-GOP size is an error. That size is 8, and less for
+  `low-delay` and for some presets with a bitrate.
+- `low-delay=true` gives each unit before the next picture arrives. It does not permit a
+  `lookahead` above 1.
 - `keyframe-interval` is the distance of the periodic keyframes. A `force-key-unit` event also
   gives a keyframe. New caps start a new sequence.
+- For a `force-key-unit` request without a running time, GStreamer sends the event downstream with
+  the next keyframe that goes out. An older keyframe can still be in the encoder. Give a running
+  time when an element such as a muxer uses that event.
 - Interlaced video is not supported.
 
 ### splotivfparse
@@ -199,14 +217,15 @@ fields are:
 | `splot-diagnostic` | `rule-id` | string | Stable name of the rule |
 | | `severity` | string | `error`, `warning` or `info` |
 | | `spec-section` | string | Section of the AV2 specification (optional) |
-| | `byte-offset` | uint64 | Position in bytes from the first input byte after the start, a flush or a discontinuity (optional) |
+| | `byte-offset` | uint64 | Position in bytes from the first input byte after the start or a flush (optional) |
 | | `bit-offset` | uint | Bit in that byte, 0 is the most significant one (optional) |
 | | `message` | string | Description |
 | `splot-validation` | `completion` | string | `end-of-stream` or `failed` |
 | | `acceptable` | boolean | Verdict |
 | | `errors`, `warnings`, `info` | uint64 | Number of findings |
 | | `omitted` | uint64 | Findings above `max-diagnostics`, which have no message |
-| | `checked-obus`, `checked-bytes`, `malformed-units` | uint64 | Checked part of the stream |
+| | `checked-obus`, `malformed-units` | uint64 | Number of checked OBUs and of units with a damaged structure |
+| | `checked-bytes` | uint64 | End position of the last checked OBU |
 
 | Property | Default | Function |
 | --- | --- | --- |
@@ -215,8 +234,12 @@ fields are:
 | `max-diagnostics` | 100 | Number of findings with a message for each stream |
 | `post-messages` | `true` | Post the messages. `fail-on-error` also works without them |
 
-A flush or a discontinuity drops the open stream without a verdict. `splotparse` does not pass on
-an incomplete unit, so look also for its warning.
+- A flush drops the open stream without a verdict. A stream without data has no verdict.
+- After a discontinuity the checks start again as for a new stream, and the totals and the
+  positions continue. Units that need the lost data, for example its sequence header, give errors.
+- A new segment has no effect.
+- After an error from `fail-on-error` the element accepts no data until a flush or a restart.
+- `splotparse` does not pass on an incomplete unit, so look also for its warning.
 
 ## Caps
 
