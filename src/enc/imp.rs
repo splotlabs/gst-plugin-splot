@@ -331,7 +331,15 @@ impl VideoEncoderImpl for SplotEnc {
 
         let mut state = self.state();
         let state_ref = state.as_mut().ok_or(gst::FlowError::NotNegotiated)?;
-        let source = state_ref.read(&input, number)?;
+        let Ok(source) = state_ref.read(&input, number) else {
+            drop(state);
+            gst::element_imp_error!(
+                self,
+                gst::StreamError::Format,
+                ("The buffer does not contain a picture of the input caps.")
+            );
+            return Err(gst::FlowError::Error);
+        };
         let result = source.and_then(|source| {
             let source = if is_key {
                 source.with_key_frame()
@@ -459,9 +467,9 @@ impl SplotEnc {
         };
         if is_first && delay.reorder > 0 {
             // The first packets have a decoding timestamp before the first picture.
-            obj.set_min_pts(period * u64::from(delay.reorder));
+            obj.set_min_pts(period.saturating_mul(delay.reorder.into()));
         }
-        let latency = period * delay.frames;
+        let latency = period.saturating_mul(delay.frames);
         gst::info!(CAT, imp = self, "The latency is {latency}");
         obj.set_latency(latency, latency);
         let output = obj.set_output_state(output_caps(input.info()), Some(input))?;
@@ -613,7 +621,7 @@ impl State {
             let first = *self.input_times.front()?;
             let missing = u64::try_from(self.reorder - self.packets).ok()?;
             self.packets += 1;
-            return Some(first?.saturating_sub(period(&self.info) * missing));
+            return Some(first?.saturating_sub(period(&self.info).saturating_mul(missing)));
         }
         self.input_times.pop_front()?
     }

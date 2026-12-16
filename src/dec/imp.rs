@@ -24,7 +24,7 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-/// A unit that is this much older than the latest one gets no picture anymore. If its picture
+/// A unit that is this much older than the units in work gets no picture anymore. If its picture
 /// comes after all, the decoder shows it with the timestamp of the unit.
 const MAX_HELD_UNITS: u32 = 64;
 
@@ -279,7 +279,8 @@ impl VideoDecoderImpl for SplotDec {
                 Err(error) => return self.recover(&error),
             };
         }
-        self.release_frames(|held| number.wrapping_sub(held) > MAX_HELD_UNITS);
+        let in_work = self.state().as_ref().map_or(0, |state| state.frame_delay);
+        self.release_frames(|held| number.wrapping_sub(held) > in_work + MAX_HELD_UNITS);
         Ok(gst::FlowSuccess::Ok)
     }
 
@@ -572,13 +573,13 @@ impl SplotDec {
         let latency = {
             let mut state = self.state();
             let Some(state) = state.as_mut() else { return };
-            let mut latency = duration * u64::from(state.frame_delay - 1);
+            let mut latency = duration.saturating_mul(u64::from(state.frame_delay - 1));
             if let Some((newest, Some(newest_pts))) = state.newest
                 && let Some(pts) = from_props(picture.props().pts)
             {
                 let units = newest.wrapping_sub(unit_number(picture));
                 let held = newest_pts.saturating_sub(pts);
-                latency = latency.max(held.min(duration * u64::from(units)));
+                latency = latency.max(held.min(duration.saturating_mul(units.into())));
             }
             if latency <= state.latency {
                 return;

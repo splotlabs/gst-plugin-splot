@@ -428,3 +428,17 @@ fn a_flush_drops_the_pictures_before_it() {
     assert!(!output[0].flags().contains(gst::BufferFlags::DELTA_UNIT));
     assert_eq!(decoded_sizes(&output).len(), 3);
 }
+
+#[test]
+fn a_buffer_without_a_complete_picture_is_an_error() {
+    let caps = "video/x-raw,format=I420,width=64,height=64,framerate=25/1";
+    let mut harness = common::harness("splotenc preset=10", caps);
+    let result = harness.push(common::buffer(&[0; 100]));
+    assert_eq!(result, Err(gst::FlowError::Error));
+    let messages = common::messages(&harness);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.type_() == gst::MessageType::Error)
+    );
+}

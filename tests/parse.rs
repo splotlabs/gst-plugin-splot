@@ -68,10 +68,29 @@ fn an_aligned_unit_goes_out_before_the_next_input() {
         let output = harness.try_pull().unwrap();
         assert_eq!(bytes(&output), *unit);
         assert_eq!(output.pts(), input.pts());
-        assert_eq!(output.duration(), input.duration());
+        // An older base class removes the duration before the element gets the buffer.
+        if gst::version() >= (1, 28, 0, 0) {
+            assert_eq!(output.duration(), input.duration());
+        }
     }
     harness.push_event(gst::event::Eos::new());
     assert!(harness.try_pull().is_none());
+}
+
+#[test]
+fn a_restart_does_not_invent_decoding_timestamps() {
+    let units = units("syn-mlayer2-crossref-8bit.obu");
+    let mut harness = harness(UNITS);
+    for _ in 0..2 {
+        harness.push(timed_buffer(&units[0], 1)).unwrap();
+        let output = harness.try_pull().unwrap();
+        assert!(output.pts().is_some());
+        assert_eq!(output.dts(), None);
+        let element = harness.element().unwrap();
+        element.set_state(gst::State::Null).unwrap();
+        harness.play();
+        harness.set_src_caps_str(UNITS);
+    }
 }
 
 #[test]

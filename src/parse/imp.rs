@@ -34,7 +34,6 @@ struct State {
     upstream: Option<gst::Structure>,
     /// The layers with a frame since the last random access point.
     layers: Vec<(ExtendedLayerId, EmbeddedLayerId)>,
-    caps: Option<gst::Caps>,
 }
 
 #[derive(Default)]
@@ -49,16 +48,7 @@ impl ObjectSubclass for SplotParse {
     type ParentType = gst_base::BaseParse;
 }
 
-impl ObjectImpl for SplotParse {
-    fn constructed(&self) {
-        self.parent_constructed();
-        let parse = self.obj();
-        // The order of the units is the coding order, so the base class cannot derive a
-        // timestamp from the previous unit.
-        parse.set_infer_ts(false);
-        parse.set_pts_interpolation(false);
-    }
-}
+impl ObjectImpl for SplotParse {}
 
 impl GstObjectImpl for SplotParse {}
 
@@ -104,6 +94,12 @@ struct Unit {
 impl BaseParseImpl for SplotParse {
     fn start(&self) -> Result<(), gst::ErrorMessage> {
         *self.state() = State::default();
+        let parse = self.obj();
+        // The order of the units is the coding order, so the base class cannot derive a
+        // timestamp from the previous unit.
+        // Before GStreamer 1.28 the base class resets these values at each stop.
+        parse.set_infer_ts(false);
+        parse.set_pts_interpolation(false);
         Ok(())
     }
 
@@ -209,7 +205,7 @@ impl BaseParseImpl for SplotParse {
                 return Err(gst::FlowError::Error);
             }
         };
-        let new_caps = state.update_caps();
+        let caps = state.source_caps();
         drop(state);
         drop(data);
 
@@ -220,7 +216,7 @@ impl BaseParseImpl for SplotParse {
             unit.len,
             unit.is_sync_point
         );
-        if let Some(caps) = new_caps {
+        if parse.src_pad().current_caps().as_ref() != Some(&caps) {
             gst::info!(CAT, imp = self, "The caps are now {caps}");
             parse.src_pad().push_event(gst::event::Caps::new(&caps));
         }
@@ -269,16 +265,6 @@ impl State {
             len: data.len(),
             is_sync_point,
         }
-    }
-
-    /// The caps for the next buffer when they are not the current caps.
-    fn update_caps(&mut self) -> Option<gst::Caps> {
-        let caps = self.source_caps();
-        if self.caps.as_ref() == Some(&caps) {
-            return None;
-        }
-        self.caps = Some(caps.clone());
-        Some(caps)
     }
 
     fn source_caps(&self) -> gst::Caps {

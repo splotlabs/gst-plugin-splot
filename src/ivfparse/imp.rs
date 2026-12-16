@@ -44,15 +44,7 @@ impl ObjectSubclass for SplotIvfParse {
     type ParentType = gst_base::BaseParse;
 }
 
-impl ObjectImpl for SplotIvfParse {
-    fn constructed(&self) {
-        self.parent_constructed();
-        let parse = self.obj();
-        // Each record has its timestamp, and the records are in coding order.
-        parse.set_infer_ts(false);
-        parse.set_pts_interpolation(false);
-    }
-}
+impl ObjectImpl for SplotIvfParse {}
 
 impl GstObjectImpl for SplotIvfParse {}
 
@@ -88,7 +80,12 @@ impl ElementImpl for SplotIvfParse {
 impl BaseParseImpl for SplotIvfParse {
     fn start(&self) -> Result<(), gst::ErrorMessage> {
         *self.state() = State::default();
-        self.obj().set_min_frame_size(IVF_HEADER_SIZE.into());
+        let parse = self.obj();
+        // Each record has its timestamp, and the records are in coding order.
+        // Before GStreamer 1.28 the base class resets these values at each stop.
+        parse.set_infer_ts(false);
+        parse.set_pts_interpolation(false);
+        parse.set_min_frame_size(IVF_HEADER_SIZE.into());
         Ok(())
     }
 

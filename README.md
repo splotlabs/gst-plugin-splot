@@ -129,6 +129,7 @@ and the colors if the stream has them. An aligned unit goes out before the next 
 
 - A raw stream has no timestamps. When it also has no frame rate, give the rate:
   `filesrc location=test.av2 ! video/x-av2,stream-format=annexb,alignment=none,framerate=30/1 ! splotparse`.
+- Timestamps from upstream stay unchanged. Before GStreamer 1.28 the output has no duration.
 - A raw file seeks only to its start. Use a container with timestamps for other positions.
 - An incomplete unit at the end of the stream gives a warning and no output.
 
@@ -244,15 +245,16 @@ CI runs these commands with Rust 1.100.0 and:
 
 ### Use a local Splot
 
-To test a change of Splot, tell Cargo to use your checkout for one command:
+To test a change of Splot, tell Cargo to use the crates of your checkout for one command:
 
 ```bash
-cargo test --all-features --config 'patch."https://github.com/splotlabs/splot".splot-decode.path="../splot/crates/splot-decode"'
+cargo test --all-features --config 'paths=["../splot/crates"]'
 ```
 
-Add one `--config` for each changed crate. Cargo then changes `Cargo.lock`. Restore the pinned
-revision with `git restore Cargo.lock`. To move the pin, change each `rev` in `Cargo.toml` to the
-same commit of Splot `main`, and run `cargo update -p splot-core`.
+This works while the checkout has the crate version and the dependencies of the pinned revision.
+It changes no file, so the next command without `--config` uses the pinned revision again. To move
+the pin, change each `rev` in `Cargo.toml` to the same commit of Splot `main`, and run
+`cargo check --all-features`, which updates `Cargo.lock`.
 
 ## License
 

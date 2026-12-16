@@ -194,6 +194,25 @@ fn the_latency_is_the_time_of_the_units_in_work() {
 }
 
 #[test]
+fn a_long_picture_duration_does_not_stop_the_decoder() {
+    let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let caps = format!("{UNITS},framerate=1/2147483647");
+    let mut harness = harness("splotdec frame-delay=100", &caps);
+    for (index, unit) in (0..).zip(&units) {
+        harness.push(timed_buffer(unit, index)).unwrap();
+    }
+    harness.push_event(gst::event::Eos::new());
+    assert_eq!(pull_all(&mut harness).len(), reference(&units).len());
+    assert_eq!(
+        messages(&harness)
+            .iter()
+            .filter(|m| m.type_() == gst::MessageType::Error)
+            .count(),
+        0
+    );
+}
+
+#[test]
 fn a_flush_discards_the_pictures_before_it() {
     let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
     let reference = reference(&units);
