@@ -40,9 +40,12 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Check the default features and each feature alone
         run: |
-          cargo clippy --locked -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --test features
           for feature in parser decoder encoder validator; do
-            cargo clippy --locked --no-default-features --features "$feature" -- -D warnings
+            only=(--locked --no-default-features --features "$feature")
+            cargo clippy "${only[@]}" --all-targets -- -D warnings
+            cargo test "${only[@]}" --test features
           done
       - name: Check that one function does not bring the others
         run: |
@@ -66,7 +69,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -81,7 +84,8 @@ jobs:
           # The libunwind of LLVM on the runner is in conflict with the one that GStreamer needs.
           sudo apt-get install -y --no-install-recommends libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-base-apps \
+            gstreamer1.0-plugins-good
       - name: Install GStreamer (macOS)
         if: runner.os == 'macOS'
         run: brew install pkgconf gstreamer
@@ -106,6 +110,7 @@ jobs:
           gst-inspect-1.0 --version
           rustc --version
       - name: Test
+        timeout-minutes: 45
         run: cargo test --all-features --locked --no-fail-fast
       - name: Build
         run: cargo build --release --all-features --locked
@@ -118,7 +123,5 @@ jobs:
           esac | tee dependencies.txt
           ! grep 'not found' dependencies.txt
       - name: Check the installed plugin
-        run: |
-          mkdir "$RUNNER_TEMP/plugins"
-          cp target/release/*gstsplot.{so,dylib,dll} "$RUNNER_TEMP/plugins" 2> /dev/null || true
-          scripts/check-installed.sh "$RUNNER_TEMP/plugins"
+        timeout-minutes: 15
+        run: scripts/check-installed.sh target/release

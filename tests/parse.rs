@@ -276,7 +276,7 @@ fn a_timed_source_gets_the_seek() {
 fn a_file_gives_the_same_units_again_after_a_seek_to_the_start() {
     for name in FIXTURES.iter().filter(|name| name.ends_with(".obu")) {
         let pipeline = launch(&format!(
-            "{} blocksize=100 ! splotparse ! appsink name=sink sync=false",
+            "{} blocksize=100 ! queue ! splotparse ! appsink name=sink sync=false",
             filesrc(&path(name))
         ));
         let sink = appsink(&pipeline, "sink");
@@ -286,7 +286,7 @@ fn a_file_gives_the_same_units_again_after_a_seek_to_the_start() {
                 .map(|sample| bytes(sample.buffer().unwrap()))
                 .collect::<Vec<_>>()
         };
-        pipeline.set_state(gst::State::Playing).unwrap();
+        common::play(&pipeline);
         assert_eq!(read(), units(name), "{name}");
         let seek = |time| pipeline.seek_simple(gst::SeekFlags::FLUSH, time);
         assert!(seek(gst::ClockTime::SECOND).is_err());

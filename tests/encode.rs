@@ -162,8 +162,10 @@ fn decoded_sizes(output: &[gst::Buffer]) -> Vec<(usize, usize)> {
     for buffer in output {
         let props = splot_decode::DataProps::default();
         while decoder.send_data(&bytes(buffer), props).unwrap() == splot_decode::SendStatus::Full {
-            let picture = decoder.wait_picture().unwrap().unwrap();
-            sizes.push((picture.width(), picture.height()));
+            // The decoder can take more units without a picture to show.
+            if let Some(picture) = decoder.wait_picture().unwrap() {
+                sizes.push((picture.width(), picture.height()));
+            }
         }
     }
     decoder.drain();

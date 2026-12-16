@@ -15,11 +15,13 @@ use common::{
 };
 use gst::prelude::*;
 use gst_check::Harness;
+use gst_video::prelude::*;
 use gst_video::{VideoFormat, VideoInfo};
 use splot_decode::{
     DecoderSettings, EmbeddedLayerId, EmbeddedLayerSelection, ExtendedLayerId,
     ExtendedLayerSelection,
 };
+use splot_encode::{Config, Encoder, SourceFrame};
 
 const FRAME: gst::ClockTime = gst::ClockTime::from_mseconds(40);
 
@@ -51,7 +53,7 @@ fn decode(inputs: Vec<gst::Buffer>, properties: &str) -> Vec<gst::Sample> {
     ));
     let source = pipeline.by_name("src").unwrap();
     let source = source.downcast::<gst_app::AppSrc>().unwrap();
-    pipeline.set_state(gst::State::Playing).unwrap();
+    common::play(&pipeline);
     for input in inputs {
         source.push_buffer(input).unwrap();
     }
@@ -151,21 +153,34 @@ fn unknown_and_repeated_timestamps_do_not_lose_pictures() {
 
 #[test]
 fn known_timestamps_have_priority_over_the_frame_rate() {
-    let units = units("syn-frame-sef-families-64x64.ivf");
     let ms = gst::ClockTime::from_mseconds;
     // The frame rate gives 40 ms for a picture.
-    let inputs = [Some(0), Some(5), None, Some(47)];
-    let expected = [0, 5, 45, 47].map(|time| Some(ms(time)));
-    let mut harness = decoder(1);
-    for (unit, time) in units.iter().zip(inputs) {
-        let mut input = buffer(unit);
-        input.get_mut().unwrap().set_pts(time.map(ms));
-        harness.push(input).unwrap();
+    let decode = |units: &[Vec<u8>], times: &[Option<u64>]| {
+        let mut harness = decoder(1);
+        for (unit, time) in units.iter().zip(times) {
+            let mut input = buffer(unit);
+            input.get_mut().unwrap().set_pts(time.map(ms));
+            harness.push(input).unwrap();
+        }
+        harness.push_event(gst::event::Eos::new());
+        let output = pull_all(&mut harness);
+        let times = output.iter().map(|buffer| buffer.pts().unwrap().mseconds());
+        times.collect::<Vec<_>>()
+    };
+    let in_order = units("syn-frame-sef-families-64x64.ivf");
+    let times = [Some(0), Some(5), None, Some(47)];
+    assert_eq!(decode(&in_order, &times), [0, 5, 45, 47]);
+
+    // The decoder shows the pictures of this stream in another order than it gets them.
+    let reordered = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let mut times = vec![None; reordered.len()];
+    let mut expected = Vec::new();
+    for (index, (unit, _)) in (0..).zip(reference(&reordered)) {
+        let time = index * index + 3 * index;
+        times[usize::try_from(unit).unwrap()] = Some(time);
+        expected.push(time);
     }
-    harness.push_event(gst::event::Eos::new());
-    let output = pull_all(&mut harness);
-    let times: Vec<_> = output.iter().map(|buffer| buffer.pts()).collect();
-    assert_eq!(times, expected);
+    assert_eq!(decode(&reordered, &times), expected);
 }
 
 #[test]
@@ -205,10 +220,7 @@ fn the_latency_is_the_time_of_the_units_in_work() {
         harness.push(timed_buffer(&units[0], 0)).unwrap();
         harness.push_event(gst::event::Eos::new());
         assert!(harness.try_pull().is_some());
-        let mut query = gst::query::Latency::new();
-        let pad = harness.element().unwrap().static_pad("src").unwrap();
-        assert!(pad.query(&mut query));
-        assert_eq!(query.result().1, FRAME * expected);
+        assert_eq!(latency(&harness), FRAME * expected);
     }
 }
 
@@ -281,12 +293,62 @@ fn a_damaged_unit_gives_a_warning_and_decoding_continues() {
 fn a_start_in_the_middle_waits_for_a_random_access_point() {
     let units = units("syn-scaled-random-420-10bit-200x150-q200.ivf");
     let pictures = reference(&units).len();
-    let inputs = units[1..].iter().chain(&units);
-    let inputs = (0..)
-        .zip(inputs)
-        .map(|(index, unit)| timed_buffer(unit, index))
-        .collect();
-    assert_eq!(decode(inputs, "frame-delay=1").len(), pictures);
+    let mut harness = decoder(1);
+    for (index, unit) in (0..).zip(units[1..].iter().chain(&units)) {
+        harness.push(timed_buffer(unit, index)).unwrap();
+    }
+    harness.push_event(gst::event::Eos::new());
+    assert_eq!(pull_all(&mut harness).len(), pictures);
+    let mut messages = messages(&harness)
+        .into_iter()
+        .map(|message| message.type_());
+    assert!(messages.any(|message| message == gst::MessageType::Warning));
+}
+
+#[test]
+fn a_still_picture_goes_out_before_the_next_unit() {
+    let units = units("syn-frame-sef-families-64x64.ivf");
+    let mut harness = decoder(4);
+    harness.push(timed_buffer(&units[0], 0)).unwrap();
+    harness.push(timed_buffer(&units[1], 1)).unwrap();
+    harness.push_event(gst_video::StillFrameEvent::builder(true).build());
+    assert_eq!(pull_all(&mut harness).len(), 2);
+    harness.push(timed_buffer(&units[2], 2)).unwrap();
+    harness.push(timed_buffer(&units[3], 3)).unwrap();
+    harness.push_event(gst::event::Eos::new());
+    assert_eq!(pull_all(&mut harness).len(), 2);
+}
+
+#[test]
+fn a_full_range_stays_without_other_colors() {
+    for (code_points, full_range, expected) in [
+        // The matrix is the one that GStreamer assumes for this size.
+        ((2, 2), true, "1:4:0:0"),
+        ((1, 1), false, "2:4:5:1"),
+        ((2, 2), false, ""),
+    ] {
+        let mut config = Config::new(64, 64);
+        config.content.color_primaries = code_points.0;
+        config.content.transfer_characteristics = code_points.1;
+        config.content.full_range = full_range;
+        let planes = [vec![100; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]];
+        let mut encoder = Encoder::new(config.clone()).unwrap();
+        encoder
+            .send_frame(SourceFrame::new(&config, 0, planes).unwrap())
+            .unwrap();
+        encoder.flush().unwrap();
+        let packet = encoder.receive_packet().unwrap().unwrap();
+        let mut harness = decoder(1);
+        harness.push(buffer(&packet.data)).unwrap();
+        harness.push_event(gst::event::Eos::new());
+        let caps = harness.sinkpad().unwrap().current_caps().unwrap();
+        let color = caps
+            .structure(0)
+            .unwrap()
+            .get::<&str>("colorimetry")
+            .unwrap_or_default();
+        assert_eq!(color, expected);
+    }
 }
 
 #[test]
@@ -298,4 +360,212 @@ fn a_downstream_stop_ends_decoding() {
         harness.push(timed_buffer(&units[0], 0)),
         Err(gst::FlowError::Flushing)
     );
+}
+
+fn segment(start: gst::ClockTime) -> gst::Event {
+    let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+    segment.set_start(start);
+    gst::event::Segment::new(&segment)
+}
+
+fn latency(harness: &Harness) -> gst::ClockTime {
+    let mut query = gst::query::Latency::new();
+    let pad = harness.element().unwrap().static_pad("src").unwrap();
+    assert!(pad.query(&mut query));
+    query.result().1
+}
+
+#[test]
+fn a_new_segment_starts_new_timestamps() {
+    let units = units("syn-frame-sef-families-64x64.ivf");
+    for frame_delay in [1, 3] {
+        let mut harness = decoder(frame_delay);
+        for (index, unit) in (50..).zip(&units) {
+            harness.push(timed_buffer(unit, index)).unwrap();
+        }
+        harness.push_event(segment(gst::ClockTime::ZERO));
+        for (index, unit) in (0..).zip(&units) {
+            harness.push(timed_buffer(unit, index)).unwrap();
+        }
+        harness.push_event(gst::event::Eos::new());
+        let output = pull_all(&mut harness);
+        let times: Vec<_> = output.iter().map(|buffer| buffer.pts()).collect();
+        let expected = [50, 51, 52, 53, 0, 1, 2, 3].map(|index| Some(FRAME * index));
+        assert_eq!(times, expected, "frame delay {frame_delay}");
+    }
+}
+
+#[test]
+fn all_layers_have_the_time_of_their_unit() {
+    let units = units("syn-mlayer2-crossref-8bit.obu");
+    let pictures = reference(&units);
+    for start in [0, 2] {
+        // Without timestamps, the frame rate gives the times from the start of the segment.
+        let mut harness = decoder(1);
+        harness.push_event(segment(FRAME * start));
+        for unit in &units {
+            harness.push(buffer(unit)).unwrap();
+        }
+        let output = pull_all(&mut harness);
+        assert_eq!(output.len(), pictures.len());
+        for (buffer, (unit, _)) in output.iter().zip(&pictures) {
+            assert_eq!(buffer.pts(), Some(FRAME * (start + unit)));
+            assert_eq!(buffer.duration(), Some(FRAME));
+        }
+
+        // The pictures before the segment go to no element.
+        let mut harness = decoder(1);
+        harness.push_event(segment(FRAME * start));
+        for (index, unit) in (0..).zip(&units) {
+            harness.push(timed_buffer(unit, index)).unwrap();
+        }
+        let times: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
+        let expected = pictures.iter().map(|(unit, _)| *unit);
+        let expected = expected.filter(|unit| *unit >= start);
+        let expected: Vec<_> = expected.map(|unit| Some(FRAME * unit)).collect();
+        assert_eq!(times, expected);
+    }
+}
+
+#[test]
+fn the_pictures_in_work_keep_the_properties_of_the_old_caps() {
+    let units = units("syn-frame-sef-families-64x64.ivf");
+    let pipeline = launch(
+        "appsrc name=src format=time ! splotdec frame-delay=4 ! appsink name=sink sync=false",
+    );
+    let source = pipeline.by_name("src").unwrap();
+    let source = source.downcast::<gst_app::AppSrc>().unwrap();
+    common::play(&pipeline);
+    for (repetition, rate) in [(0, 25), (1, 50)] {
+        let caps = format!("{UNITS},framerate={rate}/1,pixel-aspect-ratio={rate}/24");
+        let caps = caps.parse().unwrap();
+        for (index, unit) in (repetition * 4..).zip(&units) {
+            let buffer = timed_buffer(unit, index);
+            let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+            source.push_sample(&sample).unwrap();
+        }
+    }
+    source.end_of_stream().unwrap();
+    let samples = samples(&pipeline, &appsink(&pipeline, "sink"));
+    pipeline.set_state(gst::State::Null).unwrap();
+    let rates = samples.iter().map(|sample| {
+        let info = VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+        (info.fps().numer(), info.par().numer())
+    });
+    let expected = [[(25, 25); 4], [(50, 25); 4]].concat();
+    assert_eq!(rates.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn the_latency_starts_again_and_needs_no_frame_rate() {
+    let unit = &units("syn-frame-sef-families-64x64.ivf")[0];
+    let pipeline = launch(&format!(
+        "appsrc name=src format=time caps={UNITS} ! splotdec name=dec ! appsink name=sink sync=false"
+    ));
+    let source = pipeline.by_name("src").unwrap();
+    let source = source.downcast::<gst_app::AppSrc>().unwrap();
+    let decoder = pipeline.by_name("dec").unwrap();
+    // The decoder assumes 30 pictures in a second.
+    for (frame_delay, expected) in [(4u32, 99), (1, 0)] {
+        decoder.set_property("frame-delay", frame_delay);
+        common::play(&pipeline);
+        source.push_buffer(buffer(unit)).unwrap();
+        source.end_of_stream().unwrap();
+        samples(&pipeline, &appsink(&pipeline, "sink"));
+        let decoder = decoder.downcast_ref::<gst_video::VideoDecoder>().unwrap();
+        assert_eq!(decoder.latency().0.mseconds(), expected);
+        pipeline.set_state(gst::State::Ready).unwrap();
+    }
+    pipeline.set_state(gst::State::Null).unwrap();
+}
+
+#[test]
+fn a_flush_of_the_output_is_not_an_error() {
+    let unit = &units("syn-frame-sef-families-64x64.ivf")[0];
+    let mut harness = decoder(1);
+    let pad = harness.element().unwrap().static_pad("src").unwrap();
+    pad.set_active(false).unwrap();
+    assert_eq!(
+        harness.push(timed_buffer(unit, 0)),
+        Err(gst::FlowError::Flushing)
+    );
+}
+
+#[test]
+fn output_caps_that_do_not_match_are_an_error() {
+    for caps in ["video/x-raw,format=RGB", "video/x-raw,width=100"] {
+        let pipeline = launch(&format!(
+            "appsrc name=src format=time caps={UNITS} ! splotdec ! capsfilter name=caps ! fakesink"
+        ));
+        let filter = pipeline.by_name("caps").unwrap();
+        filter.set_property("caps", caps.parse::<gst::Caps>().unwrap());
+        let source = pipeline.by_name("src").unwrap();
+        let source = source.downcast::<gst_app::AppSrc>().unwrap();
+        common::play(&pipeline);
+        for unit in units("syn-frame-sef-families-64x64.ivf") {
+            let _ = source.push_buffer(buffer(&unit));
+        }
+        let _ = source.end_of_stream();
+        let bus = pipeline.bus().unwrap();
+        let types = [gst::MessageType::Error, gst::MessageType::Eos];
+        let end = bus.timed_pop_filtered(60 * gst::ClockTime::SECOND, &types);
+        assert_eq!(end.unwrap().type_(), gst::MessageType::Error, "{caps}");
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+}
+
+/// Input memory that shows whether something still uses it.
+struct Tracked(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Tracked {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[test]
+fn no_end_of_decoding_keeps_input_or_invalidates_output() {
+    let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let expected = reference(&units);
+    for end in ["eos", "flush", "stop", "downstream", "damage"] {
+        let mut harness = decoder(4);
+        let inputs: Vec<_> = units.iter().cloned().map(std::sync::Arc::new).collect();
+        for (index, input) in (0..).zip(&inputs) {
+            let mut buffer = gst::Buffer::from_slice(Tracked(input.clone()));
+            buffer.get_mut().unwrap().set_pts(FRAME * index);
+            harness.push(buffer).unwrap();
+        }
+        match end {
+            "eos" => _ = harness.push_event(gst::event::Eos::new()),
+            "flush" => {
+                harness.push_event(gst::event::FlushStart::new());
+                harness.push_event(gst::event::FlushStop::new(true));
+            }
+            "downstream" => {
+                harness.sinkpad().unwrap().set_active(false).unwrap();
+                harness.push_event(gst::event::Eos::new());
+            }
+            "damage" => {
+                harness.push(timed_buffer(&[1, 8, 1, 0xff], 99)).unwrap();
+                harness.push_event(gst::event::Eos::new());
+            }
+            _ => {}
+        }
+        let output = pull_samples(&mut harness);
+        let element = harness.element().unwrap();
+        element.set_state(gst::State::Null).unwrap();
+        for (index, input) in inputs.iter().enumerate() {
+            assert_eq!(
+                std::sync::Arc::strong_count(input),
+                1,
+                "{end}, unit {index}"
+            );
+        }
+        drop((harness, element));
+        // The pictures stay valid without the decoder.
+        for ((buffer, info), (_, expected)) in output.iter().zip(&expected) {
+            assert!(common::picture::shown(buffer, info) == *expected, "{end}");
+        }
+        assert!(end != "eos" || output.len() == expected.len());
+    }
 }

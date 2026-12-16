@@ -15,19 +15,20 @@ configuration. Splot and this plugin are pre-alpha software. Caps and properties
 
 ## Build
 
-You need GStreamer 1.20 or later with its development files, and [rustup](https://rustup.rs).
+You need GStreamer 1.20 or later with its development files, a C linker, and
+[rustup](https://rustup.rs).
 Rustup installs the Rust version from `rust-toolchain.toml`. `Cargo.lock` pins all crates, and
 Cargo downloads the pinned Splot revision.
 
 Install GStreamer:
 
 - **Debian, Ubuntu:**
-  `sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good`
-- **macOS:** `brew install pkgconf gstreamer`
+  `sudo apt install build-essential git libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-base-apps gstreamer1.0-plugins-good`
+- **macOS:** `xcode-select --install` and `brew install pkgconf gstreamer`
 - **Windows:** the MSVC 64-bit package from
   [gstreamer.freedesktop.org](https://gstreamer.freedesktop.org/download/), with the development
-  files. Add its `bin` directory to `PATH` and its `lib\pkgconfig` directory to
-  `PKG_CONFIG_PATH`.
+  files, and the C++ build tools of Visual Studio. Add the `bin` directory of GStreamer to `PATH`
+  and its `lib\pkgconfig` directory to `PKG_CONFIG_PATH`.
 
 Then build the plugin:
 
@@ -107,6 +108,16 @@ Play an IVF file:
 gst-launch-1.0 filesrc location=test.ivf ! splotivfparse ! splotparse ! splotdec ! videoconvert ! autovideosink
 ```
 
+Let GStreamer find the elements, and show the properties of a file:
+
+```bash
+gst-launch-1.0 filesrc location=test.av2 ! decodebin ! videoconvert ! autovideosink
+gst-discoverer-1.0 -v test.av2
+```
+
+For an IVF file, `gst-discoverer-1.0` shows `video/x-av2-ivf` as a video stream of size 0, and the
+AV2 stream in it with the correct properties.
+
 Check a stream (with the `validator` feature). `-m` prints the messages:
 
 ```bash
@@ -139,23 +150,32 @@ Output formats: I420, Y42B, Y444, GBR and GRAY8, and I420_10LE, I422_10LE, Y444_
 GRAY10_LE32 for 10-bit video.
 
 - `frame-delay` is the number of units in work at the same time. A live source uses 1, which adds
-  no latency. Other sources use the number of threads. The latency query gives the result.
+  no latency. Other sources use the number of threads. The latency query gives the result. It
+  assumes 30 pictures in a second when the stream gives no frame rate.
+- `threads` is the number of decoder threads. 0 gives one thread for each logical CPU.
+- Each picture has the timestamp of the unit that shows it. An IVF record can contain several
+  units with one timestamp. The decoder then adds the duration of one picture for each later unit.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
   timestamp of the unit. `extended-layer` and `embedded-layer` select one layer. The caps change
   when the size changes.
 - After a damaged unit the decoder posts a warning, continues at the next random access point and
-  asks for a keyframe.
+  asks for a keyframe. The units that it has in work at that time are lost.
+- The decoder copies each picture into a buffer of the next element. This also applies when that
+  element keeps the buffer after the decoder stops.
 - The caps do not contain HDR metadata.
 
 ### splotenc
 
 Accepts the formats of `splotdec`. Each output buffer is the temporal unit of one picture.
 
-- `preset` goes from 0 (slowest) to 10 (fastest). `rate-control` selects `constant-qp`, `crf`,
-  `capped-crf`, `vbr` or `cbr`, and `qp`, `crf`, `bitrate` and `buffer` are its values.
-- The encoder reads pictures in advance, and the latency query gives their number.
-  `low-delay=true` gives each unit before the next picture arrives.
-- A `force-key-unit` event gives a keyframe. New caps start a new sequence.
+- `preset` goes from 0 (slowest) to 10 (fastest). `preset-overrides` changes single fields of the
+  preset. `threads` does not change the output.
+- `rate-control` selects `constant-qp`, `crf`, `capped-crf`, `vbr` or `cbr`, and `qp`, `crf`,
+  `bitrate`, `buffer` and `initial-buffer` are its values.
+- The encoder reads pictures in advance, and the latency query gives their number. `lookahead`
+  sets that number. `low-delay=true` gives each unit before the next picture arrives.
+- `keyframe-interval` is the distance of the periodic keyframes. A `force-key-unit` event also
+  gives a keyframe. New caps start a new sequence.
 - Interlaced video is not supported.
 
 ### splotivfparse
@@ -231,8 +251,8 @@ cargo test --all-features --locked
 scripts/check-installed.sh target/release
 ```
 
-The last command loads the library with an empty registry and runs the pipelines of this guide
-without a display.
+The last command installs the library in an empty directory and runs the pipelines of this guide
+without a display. Windows needs the Bash of Git for it.
 
 CI runs these commands with Rust 1.100.0 and:
 
@@ -242,6 +262,8 @@ CI runs these commands with Rust 1.100.0 and:
 | Ubuntu 24.04, x86-64 | 1.24 |
 | macOS, Arm | 1.28 (Homebrew) |
 | Windows, x86-64 | 1.28 (MSVC) |
+
+CI does not test Linux on Arm, macOS on Intel, output on a display, or `gst-play-1.0`.
 
 ### Use a local Splot
 

@@ -109,29 +109,49 @@ pub fn appsink(pipeline: &gst::Pipeline, name: &str) -> gst_app::AppSink {
     pipeline.by_name(name).unwrap().downcast().unwrap()
 }
 
+/// The error or the warning that an element posted.
+fn error(pipeline: &gst::Pipeline) -> Option<String> {
+    let bus = pipeline.bus().unwrap();
+    let message = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])?;
+    Some(format!("{message:?}"))
+}
+
+/// Starts `pipeline`.
+///
+/// # Panics
+/// Panics with the error of the element that cannot start.
+pub fn play(pipeline: &gst::Pipeline) {
+    let result = pipeline.set_state(gst::State::Playing);
+    assert!(result.is_ok(), "no start: {:?}", error(pipeline));
+}
+
+/// The next sample of `sink`.
+///
+/// # Panics
+/// Panics with the error of an element when no sample comes for a minute.
+pub fn sample(pipeline: &gst::Pipeline, sink: &gst_app::AppSink) -> gst::Sample {
+    let sample = sink.try_pull_sample(60 * gst::ClockTime::SECOND);
+    sample.unwrap_or_else(|| panic!("no sample: {:?}", error(pipeline)))
+}
+
 /// The samples that `sink` gets up to the end of the stream.
 ///
 /// # Panics
-/// Panics when an element posts an error, or when no sample comes for a minute.
+/// Panics when an element posts an error or a warning, or when no sample comes for a minute.
 pub fn samples(pipeline: &gst::Pipeline, sink: &gst_app::AppSink) -> Vec<gst::Sample> {
-    let bus = pipeline.bus().unwrap();
     let mut samples = Vec::new();
     while let Some(sample) = sink.try_pull_sample(60 * gst::ClockTime::SECOND) {
         samples.push(sample);
     }
-    if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
-        && let gst::MessageView::Error(error) = message.view()
-    {
-        panic!("{}: {:?}", error.error(), error.debug());
-    }
-    assert!(sink.is_eos(), "the stream did not end");
+    let error = error(pipeline);
+    assert!(error.is_none() && sink.is_eos(), "no end: {error:?}");
     samples
 }
 
 /// The output of the elements in `description` up to the end of the stream.
 pub fn collect(description: &str) -> Vec<gst::Sample> {
     let pipeline = launch(&format!("{description} ! appsink name=sink sync=false"));
-    pipeline.set_state(gst::State::Playing).unwrap();
+    play(&pipeline);
     let samples = samples(&pipeline, &appsink(&pipeline, "sink"));
     pipeline.set_state(gst::State::Null).unwrap();
     samples

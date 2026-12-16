@@ -233,7 +233,7 @@ fn a_seek_starts_at_a_keyframe_before_the_target() {
         filesrc(&location)
     ));
     let sink = appsink(&pipeline, "sink");
-    pipeline.set_state(gst::State::Playing).unwrap();
+    common::play(&pipeline);
     let rest = || {
         samples(&pipeline, &sink)
             .iter()

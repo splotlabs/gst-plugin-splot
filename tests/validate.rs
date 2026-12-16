@@ -306,8 +306,8 @@ fn pipelines_report_the_totals() {
             .to_owned(),
     ];
     for description in descriptions {
-        let pipeline = gst::parse::launch(&description).unwrap();
-        pipeline.set_state(gst::State::Playing).unwrap();
+        let pipeline = common::launch(&description);
+        common::play(&pipeline);
         let bus = pipeline.bus().unwrap();
         let mut totals = None;
         for message in bus.iter_timed(30 * gst::ClockTime::SECOND) {
