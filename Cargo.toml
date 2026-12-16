@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+[package]
+name = "gst-plugin-splot"
+version = "0.1.0"
+description = "GStreamer plugin for AV2 video, built on Splot"
+authors = ["Bartosz Tomczyk <bartekplus@gmail.com>"]
+repository = "https://github.com/splotlabs/gst-plugin-splot"
+license = "PolyForm-Noncommercial-1.0.0"
+edition = "2024"
+rust-version = "1.100.0"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "gstsplot"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["parser", "decoder", "encoder"]
+# splotparse, splotivfparse and the typefinders.
+parser = ["dep:gst-base", "dep:gst-video", "dep:splot-parser"]
+# splotdec.
+decoder = ["dep:gst-video", "dep:splot-decode", "dep:splot-recon"]
+# splotenc.
+encoder = ["dep:gst-video", "dep:splot-encode"]
+# splotvalidate.
+validator = ["dep:gst-base", "dep:splot-validate"]
+
+[dependencies]
+gst = { package = "gstreamer", version = "0.25" }
+gst-base = { package = "gstreamer-base", version = "0.25", optional = true }
+gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_20"], optional = true }
+
+# One revision for all Splot crates. See "Use a local Splot" in README.md.
+splot-decode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
+splot-encode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
+splot-parser = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
+splot-recon = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
+splot-validate = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
+
+[dev-dependencies]
+gst-app = { package = "gstreamer-app", version = "0.25" }
+gst-check = { package = "gstreamer-check", version = "0.25" }
+gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_20"] }
+splot-decode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
+splot-encode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
+splot-parser = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
+splot-validate = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
+
+[build-dependencies]
+gst-plugin-version-helper = "0.8"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+doc_markdown = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# The codec is too slow without optimization, and its worker stacks are too small for it.
+[profile.dev.package."*"]
+opt-level = 2
+debug = "line-tables-only"

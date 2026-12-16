@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+use crate::caps;
+use gst::glib;
+use gst::prelude::*;
+use gst_video::prelude::*;
+use gst_video::subclass::prelude::*;
+use gst_video::video_codec_state::Readable;
+use gst_video::{VideoCodecFrame, VideoCodecState, VideoFormat};
+use splot_decode::{
+    DataProps, DecodeError, Decoder, DecoderSettings, EmbeddedLayerId, EmbeddedLayerSelection,
+    ExtendedLayerId, ExtendedLayerSelection, FrameDelay, Picture, PictureSamples, SendStatus,
+    ThreadCount,
+};
+use splot_recon::{BitDepth, PixelFormat, PlaneId};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
+    gst::DebugCategory::new(
+        "splotdec",
+        gst::DebugColorFlags::empty(),
+        Some("Splot AV2 decoder"),
+    )
+});
+
+/// A unit that is this much older than the latest one gets no picture anymore. If its picture
+/// comes after all, the decoder shows it with the timestamp of the unit.
+const MAX_HELD_UNITS: u32 = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct Settings {
+    threads: u32,
+    frame_delay: u32,
+    extended_layer: i32,
+    embedded_layer: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            threads: 0,
+            frame_delay: 0,
+            extended_layer: -1,
+            embedded_layer: -1,
+        }
+    }
+}
+
+struct State {
+    decoder: Decoder,
+    /// The number of temporal units that the decoder works on at the same time.
+    frame_delay: u32,
+    /// The latest unit and its timestamp.
+    newest: Option<(u32, Option<gst::ClockTime>)>,
+    input: VideoCodecState<'static, Readable>,
+    /// The format of the previous picture.
+    output: Option<Output>,
+    latency: gst::ClockTime,
+    /// The decoder had an error and showed no picture after it.
+    has_failed: bool,
+}
+
+/// The properties of a picture that need a negotiation when they change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Output {
+    format: VideoFormat,
+    width: usize,
+    height: usize,
+    colorimetry: Option<gst_video::VideoColorimetry>,
+    chroma_site: Option<gst_video::VideoChromaSite>,
+    aspect_ratio: Option<gst::Fraction>,
+    frame_rate: Option<gst::Fraction>,
+}
+
+#[derive(Default)]
+pub struct SplotDec {
+    settings: Mutex<Settings>,
+    state: Mutex<Option<State>>,
+}
+
+#[glib::object_subclass]
+impl ObjectSubclass for SplotDec {
+    const NAME: &'static str = "GstSplotDec";
+    type Type = super::SplotDec;
+    type ParentType = gst_video::VideoDecoder;
+}
+
+impl ObjectImpl for SplotDec {
+    fn properties() -> &'static [glib::ParamSpec] {
+        static PROPERTIES: LazyLock<Vec<glib::ParamSpec>> = LazyLock::new(|| {
+            let defaults = Settings::default();
+            vec![
+                glib::ParamSpecUInt::builder("threads")
+                    .nick("Threads")
+                    .blurb("Number of decoder threads (0 = one for each logical CPU)")
+                    .maximum(1024)
+                    .default_value(defaults.threads)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecUInt::builder("frame-delay")
+                    .nick("Frame delay")
+                    .blurb(
+                        "Number of temporal units that the decoder works on at the same time. \
+                         A larger value increases the throughput, and each unit adds the duration \
+                         of one picture to the latency (0 = 1 for a live source, else the number \
+                         of threads)",
+                    )
+                    .maximum(1024)
+                    .default_value(defaults.frame_delay)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecInt::builder("extended-layer")
+                    .nick("Extended layer")
+                    .blurb("Only decode this extended layer (-1 = all)")
+                    .minimum(-1)
+                    .maximum(30)
+                    .default_value(defaults.extended_layer)
+                    .mutable_ready()
+                    .build(),
+                glib::ParamSpecInt::builder("embedded-layer")
+                    .nick("Embedded layer")
+                    .blurb("Only show the pictures of this embedded layer (-1 = all)")
+                    .minimum(-1)
+                    .maximum(7)
+                    .default_value(defaults.embedded_layer)
+                    .mutable_ready()
+                    .build(),
+            ]
+        });
+        &PROPERTIES
+    }
+
+    fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+        let mut settings = self.settings();
+        match pspec.name() {
+            "threads" => assign(&mut settings.threads, value),
+            "frame-delay" => assign(&mut settings.frame_delay, value),
+            "extended-layer" => assign(&mut settings.extended_layer, value),
+            "embedded-layer" => assign(&mut settings.embedded_layer, value),
+            _ => {}
+        }
+    }
+
+    fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+        let settings = *self.settings();
+        match pspec.name() {
+            "threads" => settings.threads.to_value(),
+            "frame-delay" => settings.frame_delay.to_value(),
+            "extended-layer" => settings.extended_layer.to_value(),
+            _ => settings.embedded_layer.to_value(),
+        }
+    }
+
+    fn constructed(&self) {
+        self.parent_constructed();
+        let obj = self.obj();
+        obj.set_packetized(true);
+        obj.set_needs_format(true);
+    }
+}
+
+fn assign<'v, T: glib::value::FromValue<'v>>(target: &mut T, value: &'v glib::Value) {
+    if let Ok(value) = value.get() {
+        *target = value;
+    }
+}
+
+impl GstObjectImpl for SplotDec {}
+
+impl ElementImpl for SplotDec {
+    fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+        static METADATA: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
+            gst::subclass::ElementMetadata::new(
+                "Splot AV2 decoder",
+                "Codec/Decoder/Video",
+                "Decodes AV2 video",
+                "Bartosz Tomczyk <bartekplus@gmail.com>",
+            )
+        });
+        Some(&METADATA)
+    }
+
+    fn pad_templates() -> &'static [gst::PadTemplate] {
+        static TEMPLATES: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
+            let src = gst_video::VideoCapsBuilder::new()
+                .format_list(caps::RAW_FORMATS)
+                .build();
+            [
+                ("sink", gst::PadDirection::Sink, caps::units().build()),
+                ("src", gst::PadDirection::Src, src),
+            ]
+            .into_iter()
+            .filter_map(|(name, direction, caps)| {
+                gst::PadTemplate::new(name, direction, gst::PadPresence::Always, &caps).ok()
+            })
+            .collect()
+        });
+        &TEMPLATES
+    }
+}
+
+impl VideoDecoderImpl for SplotDec {
+    fn stop(&self) -> Result<(), gst::ErrorMessage> {
+        *self.state() = None;
+        Ok(())
+    }
+
+    /// The stream describes itself, so new caps do not interrupt a running decoder.
+    fn set_format(
+        &self,
+        input: &VideoCodecState<'static, Readable>,
+    ) -> Result<(), gst::LoggableError> {
+        if let Some(state) = self.state().as_mut() {
+            state.input = input.clone();
+            state.output = None;
+            return Ok(());
+        }
+        let settings = *self.settings();
+        let threads = ThreadCount::from_count_or_auto(settings.threads as usize);
+        let frame_delay = match settings.frame_delay {
+            0 if self.is_live() => 1,
+            frame_delay => frame_delay,
+        };
+        let frame_delay = FrameDelay::from_count_or_auto(frame_delay as usize);
+        let mut decoder_settings = DecoderSettings::default()
+            .with_threads(threads)
+            .with_frame_delay(frame_delay);
+        if let Ok(layer) = u8::try_from(settings.extended_layer) {
+            decoder_settings = decoder_settings.with_extended_layer_selection(
+                ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(layer)),
+            );
+        }
+        if let Ok(layer) = u8::try_from(settings.embedded_layer) {
+            decoder_settings = decoder_settings.with_embedded_layer_selection(
+                EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(layer)),
+            );
+        }
+        let decoder = Decoder::new(decoder_settings)
+            .map_err(|error| gst::loggable_error!(CAT, "Cannot open the decoder: {error}"))?;
+        let frame_delay = frame_delay.resolve(threads.resolve()).get();
+        gst::info!(CAT, imp = self, "{settings:?}, frame delay {frame_delay}");
+        *self.state() = Some(State {
+            decoder,
+            frame_delay: u32::try_from(frame_delay).unwrap_or(u32::MAX),
+            newest: None,
+            input: input.clone(),
+            output: None,
+            latency: gst::ClockTime::ZERO,
+            has_failed: false,
+        });
+        Ok(())
+    }
+
+    fn handle_frame(&self, frame: VideoCodecFrame) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let number = frame.system_frame_number();
+        let pts = frame.pts();
+        let props = DataProps::default()
+            .with_user_data(number.into())
+            .with_pts(to_props(pts))
+            .with_duration(to_props(frame.duration()));
+        let input = frame.input_buffer_owned().ok_or(gst::FlowError::Error)?;
+        drop(frame);
+        let data = input.map_readable().map_err(|_| gst::FlowError::Error)?;
+
+        let mut is_sent = false;
+        loop {
+            let result = {
+                let mut state = self.state();
+                let state = state.as_mut().ok_or(gst::FlowError::NotNegotiated)?;
+                state.newest = Some((number, pts));
+                state.advance(&data, props, &mut is_sent)
+            };
+            match result {
+                Ok(Some(picture)) => self.show(&picture)?,
+                Ok(None) if is_sent => break,
+                // The decoder has room for the unit now.
+                Ok(None) => continue,
+                Err(error) => return self.recover(&error),
+            };
+        }
+        self.release_frames(|held| number.wrapping_sub(held) > MAX_HELD_UNITS);
+        Ok(gst::FlowSuccess::Ok)
+    }
+
+    /// Shows the pictures that need no more input. The references stay, because the next unit
+    /// can use them.
+    fn drain(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
+        self.show_all(Decoder::wait_picture)
+    }
+
+    fn finish(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
+        self.end_stream()
+    }
+
+    fn flush(&self) -> bool {
+        self.reset_decoder();
+        true
+    }
+
+    fn sink_event(&self, event: gst::Event) -> bool {
+        // No unit after these events refers to a unit before them.
+        if matches!(
+            event.type_(),
+            gst::EventType::StreamStart | gst::EventType::SegmentDone
+        ) && let Err(error) = self.end_stream()
+        {
+            gst::debug!(CAT, imp = self, "Cannot show the last pictures: {error}");
+        }
+        self.parent_sink_event(event)
+    }
+}
+
+impl State {
+    /// Sends `data` when the decoder has room for it, and takes a picture.
+    fn advance(
+        &mut self,
+        data: &[u8],
+        props: DataProps,
+        is_sent: &mut bool,
+    ) -> Result<Option<Picture>, DecodeError> {
+        if !*is_sent {
+            *is_sent = self.decoder.send_data(data, props)? == SendStatus::Accepted;
+        }
+        if *is_sent && self.frame_delay == 1 {
+            // The decoder works on no other unit, so a wait costs no throughput. Without it, the
+            // picture stays in the decoder until the next unit arrives.
+            self.decoder.wait_picture()
+        } else {
+            self.decoder.get_picture()
+        }
+    }
+
+    /// The format of `picture`. The stream has priority over the caps from upstream.
+    fn describe(&self, picture: &Picture) -> Output {
+        let content = picture.content_interpretation();
+        let color = content.and_then(|content| content.color_description);
+        let color = color.map(|color| color.derived());
+        let is_rgb = color.is_some_and(|color| color.code_points.matrix_coefficients == 0);
+        let layout = picture.pixel_format();
+        let format = match (layout, picture.bit_depth()) {
+            (PixelFormat::Monochrome, BitDepth::Eight) => VideoFormat::Gray8,
+            (PixelFormat::Monochrome, BitDepth::Ten) => VideoFormat::Gray10Le32,
+            (PixelFormat::Yuv420, BitDepth::Eight) => VideoFormat::I420,
+            (PixelFormat::Yuv420, BitDepth::Ten) => VideoFormat::I42010le,
+            (PixelFormat::Yuv422, BitDepth::Eight) => VideoFormat::Y42b,
+            (PixelFormat::Yuv422, BitDepth::Ten) => VideoFormat::I42210le,
+            (PixelFormat::Yuv444, BitDepth::Eight) if is_rgb => VideoFormat::Gbr,
+            (PixelFormat::Yuv444, BitDepth::Ten) if is_rgb => VideoFormat::Gbr10le,
+            (PixelFormat::Yuv444, BitDepth::Eight) => VideoFormat::Y444,
+            (PixelFormat::Yuv444, BitDepth::Ten) => VideoFormat::Y44410le,
+        };
+        let is_subsampled = matches!(layout, PixelFormat::Yuv420 | PixelFormat::Yuv422);
+        let timing = content.and_then(|content| content.timing_info);
+        Output {
+            format,
+            width: picture.width(),
+            height: picture.height(),
+            colorimetry: color.and_then(|color| {
+                let points = color.code_points;
+                caps::colorimetry(
+                    points.color_primaries,
+                    points.transfer_characteristics,
+                    points.matrix_coefficients,
+                    color.full_range,
+                )
+            }),
+            chroma_site: content
+                .and_then(|content| content.chroma_sample_position)
+                .filter(|_| is_subsampled)
+                .and_then(|position| caps::chroma_site(position.top)),
+            aspect_ratio: content
+                .and_then(|content| content.aspect_ratio?.derived_sar())
+                .and_then(|(width, height)| caps::fraction(width.into(), height.into())),
+            frame_rate: timing
+                .filter(|timing| timing.equal_picture_interval)
+                .filter(|_| self.input.info().fps().numer() == 0)
+                .and_then(|timing| {
+                    caps::frame_rate(
+                        timing.num_units_in_display_tick,
+                        timing.time_scale,
+                        timing.num_ticks_per_picture_minus_1,
+                    )
+                }),
+        }
+    }
+}
+
+impl SplotDec {
+    fn settings(&self) -> MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn state(&self) -> MutexGuard<'_, Option<State>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_live(&self) -> bool {
+        let mut query = gst::query::Latency::new();
+        self.obj().sink_pad().peer_query(&mut query) && query.result().0
+    }
+
+    fn reset_decoder(&self) {
+        if let Some(state) = self.state().as_mut() {
+            state.decoder.flush();
+            state.newest = None;
+        }
+    }
+
+    /// Releases the units without a picture whose number passes `is_done`.
+    fn release_frames(&self, is_done: impl Fn(u32) -> bool) {
+        let obj = self.obj();
+        for frame in obj.frames() {
+            if is_done(frame.system_frame_number()) {
+                obj.release_frame(frame);
+            }
+        }
+    }
+
+    /// Shows the pictures that `next` takes from the decoder.
+    fn show_all(
+        &self,
+        next: impl Fn(&mut Decoder) -> Result<Option<Picture>, DecodeError>,
+    ) -> Result<gst::FlowSuccess, gst::FlowError> {
+        loop {
+            let result = match self.state().as_mut() {
+                Some(state) => next(&mut state.decoder),
+                None => Ok(None),
+            };
+            match result {
+                Ok(Some(picture)) => self.show(&picture)?,
+                Ok(None) => return Ok(gst::FlowSuccess::Ok),
+                Err(error) => return self.recover(&error),
+            };
+        }
+    }
+
+    /// Shows all pictures and prepares the decoder for a new stream.
+    fn end_stream(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
+        if let Some(state) = self.state().as_mut() {
+            state.decoder.drain();
+        }
+        let flow = self.show_all(Decoder::get_picture);
+        self.reset_decoder();
+        self.release_frames(|_| true);
+        flow
+    }
+
+    /// Continues at the next random access point after `error`.
+    ///
+    /// shortcut: the units that wait in the decoder are lost, so a random access point among them
+    /// is lost too. Send them again when a frame delay above 1 must keep it.
+    fn recover(&self, error: &DecodeError) -> Result<gst::FlowSuccess, gst::FlowError> {
+        // The pictures before the error are complete.
+        loop {
+            let result = match self.state().as_mut() {
+                Some(state) => state.decoder.get_picture(),
+                None => break,
+            };
+            let Ok(Some(picture)) = result else { break };
+            self.show(&picture)?;
+        }
+        let obj = self.obj();
+        let (newest, is_first) = match self.state().as_mut() {
+            Some(state) => (
+                state.newest,
+                !std::mem::replace(&mut state.has_failed, true),
+            ),
+            None => (None, true),
+        };
+        if let Some(frame) = newest.and_then(|(number, _)| obj.frame(number.cast_signed())) {
+            obj.request_sync_point(
+                &frame,
+                gst_video::VideoDecoderRequestSyncPointFlags::DISCARD_INPUT,
+            );
+        }
+        self.reset_decoder();
+        self.release_frames(|_| true);
+        // Each unit up to the next random access point can fail for the same reason.
+        if is_first {
+            gst::element_imp_warning!(
+                self,
+                gst::StreamError::Decode,
+                ("Cannot decode a part of the AV2 stream."),
+                ["{error}"]
+            );
+        }
+        gst_video::video_decoder_error!(
+            obj,
+            1,
+            gst::StreamError::Decode,
+            ("Cannot decode the AV2 stream."),
+            ["{error}"]
+        )
+    }
+
+    /// Sends `picture` downstream with the timing of the unit that shows it.
+    fn show(&self, picture: &Picture) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let obj = self.obj();
+        let info = self.negotiate(picture)?;
+        self.update_latency(picture, &info);
+        let number = unit_number(picture);
+        if let Some(mut frame) = obj.frame(number.cast_signed()) {
+            obj.allocate_output_frame(&mut frame, None)?;
+            let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;
+            copy(picture, buffer, &info)?;
+            return obj.finish_frame(frame);
+        }
+        // A unit with several layers shows one picture for each layer. The base class takes only
+        // one picture for each unit.
+        let mut buffer = obj
+            .allocate_output_buffer()
+            .map_err(|_| gst::FlowError::Error)?;
+        let output = buffer.make_mut();
+        copy(picture, output, &info)?;
+        output.set_pts(from_props(picture.props().pts));
+        output.set_duration(from_props(picture.props().duration));
+        obj.src_pad().push(buffer)
+    }
+
+    /// Sets the output caps for `picture`.
+    fn negotiate(&self, picture: &Picture) -> Result<gst_video::VideoInfo, gst::FlowError> {
+        let obj = self.obj();
+        let (output, input) = {
+            let mut state = self.state();
+            let state = state.as_mut().ok_or(gst::FlowError::Flushing)?;
+            state.has_failed = false;
+            let output = state.describe(picture);
+            if state.output.as_ref() == Some(&output)
+                && let Some(current) = obj.output_state()
+            {
+                return Ok(current.info().clone());
+            }
+            (output, state.input.clone())
+        };
+        let size = |size: usize| u32::try_from(size).map_err(|_| gst::FlowError::NotNegotiated);
+        let mut codec_state = obj.set_output_state(
+            output.format,
+            size(output.width)?,
+            size(output.height)?,
+            Some(&input),
+        )?;
+        let mut info = gst_video::VideoInfo::builder_from_info(codec_state.info());
+        info = info
+            .colorimetry_if_some(output.colorimetry.as_ref())
+            .chroma_site_if_some(output.chroma_site)
+            .par_if_some(output.aspect_ratio)
+            .fps_if_some(output.frame_rate);
+        let info = info.build().map_err(|_| gst::FlowError::NotNegotiated)?;
+        gst::info!(CAT, imp = self, "The output is now {info:?}");
+        codec_state.set_info(info.clone());
+        obj.negotiate(codec_state)?;
+        if let Some(state) = self.state().as_mut() {
+            state.output = Some(output);
+        }
+        Ok(info)
+    }
+
+    /// A unit arrives at its timestamp plus the latency from upstream. The decoder adds the time
+    /// from the unit that shows `picture` to the unit that completes it.
+    fn update_latency(&self, picture: &Picture, info: &gst_video::VideoInfo) {
+        let fps = info.fps();
+        let duration = if let (Ok(rate @ 1..), Ok(scale)) =
+            (u64::try_from(fps.numer()), u64::try_from(fps.denom()))
+        {
+            gst::ClockTime::SECOND * scale / rate
+        } else if let Some(duration) = from_props(picture.props().duration) {
+            duration
+        } else {
+            return;
+        };
+        let latency = {
+            let mut state = self.state();
+            let Some(state) = state.as_mut() else { return };
+            let mut latency = duration * u64::from(state.frame_delay - 1);
+            if let Some((newest, Some(newest_pts))) = state.newest
+                && let Some(pts) = from_props(picture.props().pts)
+            {
+                let units = newest.wrapping_sub(unit_number(picture));
+                let held = newest_pts.saturating_sub(pts);
+                latency = latency.max(held.min(duration * u64::from(units)));
+            }
+            if latency <= state.latency {
+                return;
+            }
+            state.latency = latency;
+            latency
+        };
+        gst::info!(CAT, imp = self, "The latency is now {latency}");
+        self.obj().set_latency(latency, latency);
+    }
+}
+
+/// The base class number of the unit that shows `picture`.
+fn unit_number(picture: &Picture) -> u32 {
+    u32::try_from(picture.provenance().display.user_data).unwrap_or(u32::MAX)
+}
+
+/// The decoder has no value for an unknown time, so a negative one shows it.
+fn to_props(time: Option<gst::ClockTime>) -> i64 {
+    time.and_then(|time| i64::try_from(time.nseconds()).ok())
+        .unwrap_or(-1)
+}
+
+fn from_props(time: i64) -> Option<gst::ClockTime> {
+    u64::try_from(time).ok().map(gst::ClockTime::from_nseconds)
+}
+
+/// Copies the visible samples of `picture`.
+fn copy(
+    picture: &Picture,
+    buffer: &mut gst::BufferRef,
+    info: &gst_video::VideoInfo,
+) -> Result<(), gst::FlowError> {
+    let mut frame = gst_video::VideoFrameRef::from_buffer_ref_writable(buffer, info)
+        .map_err(|_| gst::FlowError::Error)?;
+    let is_packed = info.format() == VideoFormat::Gray10Le32;
+    for (index, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+        let Some(samples) = picture.plane(plane) else {
+            continue;
+        };
+        let stride = frame.plane_stride().get(index).copied().unwrap_or_default();
+        let stride = usize::try_from(stride).map_err(|_| gst::FlowError::Error)?;
+        let target = u32::try_from(index)
+            .ok()
+            .and_then(|index| frame.plane_data_mut(index).ok())
+            .ok_or(gst::FlowError::Error)?;
+        let rows = target.chunks_mut(stride.max(1));
+        match samples {
+            PictureSamples::Eight(samples) => {
+                for (target, row) in rows.zip(samples.visible_rows()) {
+                    target
+                        .get_mut(..row.len())
+                        .ok_or(gst::FlowError::Error)?
+                        .copy_from_slice(row);
+                }
+            }
+            PictureSamples::Ten(samples) if is_packed => {
+                for (target, row) in rows.zip(samples.visible_rows()) {
+                    for (word, samples) in target.as_chunks_mut().0.iter_mut().zip(row.chunks(3)) {
+                        *word = samples
+                            .iter()
+                            .rev()
+                            .fold(0, |word, &sample| word << 10 | u32::from(sample))
+                            .to_le_bytes();
+                    }
+                }
+            }
+            PictureSamples::Ten(samples) => {
+                for (target, row) in rows.zip(samples.visible_rows()) {
+                    for (bytes, sample) in target.as_chunks_mut().0.iter_mut().zip(row) {
+                        *bytes = sample.to_le_bytes();
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
