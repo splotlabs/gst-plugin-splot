@@ -9,7 +9,6 @@
 mod common;
 
 use common::{FIXTURES, UNITS, buffer, bytes, harness, messages, pull_all, timed_buffer, units};
-use gst::prelude::*;
 use gst_check::Harness;
 use splot_encode::{Config, Encoder, SourceFrame};
 use splot_parser::Obus;
@@ -297,6 +296,7 @@ fn a_new_stream_ends_the_previous_one() {
 #[cfg(all(feature = "parser", feature = "encoder"))]
 #[test]
 fn pipelines_report_the_totals() {
+    use gst::prelude::*;
     common::init();
     let file = common::filesrc(&common::path(NAME));
     let descriptions = [
