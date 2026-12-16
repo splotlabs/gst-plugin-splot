@@ -169,7 +169,8 @@ GRAY10_LE32 for 10-bit video.
   assumes 30 pictures in a second when the stream gives no frame rate.
 - `threads` is the number of decoder threads. 0 gives one thread for each logical CPU.
 - Each picture has the timestamp of the unit that shows it. An IVF record can contain several
-  units with one timestamp. The decoder then adds the duration of one picture for each later unit.
+  units with one timestamp, and only the first unit has it. The decoder then adds the duration of
+  one picture for each later unit.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
   timestamp of the unit. `extended-layer` and `embedded-layer` select one layer. The caps change
   when the size changes.
@@ -193,11 +194,13 @@ Accepts the formats of `splotdec`. Each output buffer is the temporal unit of on
 - `low-delay=true` gives each unit before the next picture arrives. It does not permit a
   `lookahead` above 1.
 - `keyframe-interval` is the distance of the periodic keyframes. A `force-key-unit` event also
-  gives a keyframe. New caps start a new sequence.
+  gives a keyframe. New caps start a new sequence. GStreamer does not pass on a change of only the
+  HDR metadata, so the stream then keeps the old metadata.
 - For a `force-key-unit` request without a running time, GStreamer sends the event downstream with
   the next keyframe that goes out. An older keyframe can still be in the encoder. Give a running
   time when an element such as a muxer uses that event.
-- Interlaced video is not supported.
+- `rate-control=cbr`, `vbr` and `capped-crf` need a constant frame rate. Interlaced video is not
+  supported.
 
 ### splotivfparse
 

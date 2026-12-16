@@ -8,7 +8,7 @@ use gst::prelude::*;
 use gst_video::prelude::*;
 use gst_video::subclass::prelude::*;
 use gst_video::video_codec_state::Readable;
-use gst_video::{VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat, VideoInfo};
+use gst_video::{VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat};
 use splot_encode::rate_control::{MAX_BITRATE_KBPS, MAX_BUFFER_MS};
 use splot_encode::{
     BitDepth, CancelToken, ChromaSamplePosition, Config, ContentDescription, ContentLightLevel,
@@ -62,11 +62,13 @@ impl Default for Settings {
     }
 }
 
+type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
 struct State {
     /// The properties at the start of the stream. A change must not move the decoding timestamps.
     settings: Settings,
     config: Config,
-    info: VideoInfo,
+    input: VideoCodecState<'static, Readable>,
     /// `None` after a flush or the end of the stream. The next picture opens a new one.
     encoder: Option<Encoder>,
     /// The packets that come before a packet with an earlier picture.
@@ -422,21 +424,38 @@ impl SplotEnc {
         Ok(state.encoder.insert(encoder))
     }
 
-    /// Applies new input caps after the packets of the previous ones.
-    fn configure(
-        &self,
-        input: &VideoCodecState<'static, Readable>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let obj = self.obj();
-        let info = input.info().clone();
-        let settings = match self.state().as_ref() {
-            Some(state) => state.settings.clone(),
-            None => self.settings().clone(),
+    /// Uses new input caps, or continues with the previous ones after an error.
+    fn configure(&self, input: &VideoCodecState<'static, Readable>) -> Outcome {
+        let (settings, previous) = match self.state().as_ref() {
+            Some(state) => (
+                state.settings.clone(),
+                Some((state.config.clone(), state.input.clone())),
+            ),
+            None => (self.settings().clone(), None),
         };
         let config = settings.config(input)?;
         config.validate()?;
-        gst::info!(CAT, imp = self, "{config:?}");
+        self.apply(&settings, config, input).inspect_err(|_| {
+            // The base class also keeps the previous caps.
+            self.close_encoder();
+            if let Some((config, input)) = previous {
+                let result = self.apply(&settings, config, &input);
+                gst::debug!(CAT, imp = self, "Back to the previous caps: {result:?}");
+            } else {
+                *self.state() = None;
+            }
+        })
+    }
 
+    /// Starts a new sequence after the packets of the previous one.
+    fn apply(
+        &self,
+        settings: &Settings,
+        config: Config,
+        input: &VideoCodecState<'static, Readable>,
+    ) -> Outcome {
+        let obj = self.obj();
+        gst::info!(CAT, imp = self, "{config:?}");
         let packets = match self.state().as_mut() {
             Some(State {
                 encoder: Some(encoder),
@@ -447,25 +466,28 @@ impl SplotEnc {
         for packet in packets {
             self.show(packet)?;
         }
-        let period = period(&info);
+        let period = period(input);
         let (delay, is_first) = {
             let mut guard = self.state();
             let is_first = guard.is_none();
             let state = guard.get_or_insert_with(|| State {
-                settings,
+                settings: settings.clone(),
                 config: config.clone(),
-                info: info.clone(),
+                input: input.clone(),
                 encoder: None,
                 reorder: 0,
                 input_times: VecDeque::new(),
                 packets: 0,
             });
             state.config = config;
-            state.info = info;
+            state.input = input.clone();
             let delay = self.encoder(state)?.packet_delay();
             state.reorder = usize::try_from(delay.reorder)?;
             (delay, is_first)
         };
+        if settings.low_delay && delay.frames > 0 {
+            return Err("low-delay=true does not permit a lookahead above 1".into());
+        }
         if is_first && delay.reorder > 0 {
             // The first packets have a decoding timestamp before the first picture.
             obj.set_min_pts(period.saturating_mul(delay.reorder.into()));
@@ -531,10 +553,7 @@ impl SplotEnc {
 }
 
 impl Settings {
-    fn config(
-        &self,
-        input: &VideoCodecState<'static, Readable>,
-    ) -> Result<Config, Box<dyn std::error::Error>> {
+    fn config(&self, input: &VideoCodecState<'static, Readable>) -> Outcome<Config> {
         let info = input.info();
         if info.is_interlaced() {
             return Err("the input is interlaced".into());
@@ -550,7 +569,7 @@ impl Settings {
             VideoFormat::Y42b | VideoFormat::I42210le => PixelFormat::Yuv422,
             _ => PixelFormat::Yuv444,
         };
-        let has_rate = info.fps().numer() > 0;
+        let has_rate = caps::period(info).is_some();
         if has_rate {
             config.frame_rate = (
                 info.fps().numer().unsigned_abs(),
@@ -591,9 +610,6 @@ impl Settings {
             config.preset_overrides.push(change);
         };
         if self.low_delay {
-            if self.lookahead > 1 {
-                return Err("low-delay=true needs lookahead 0 or 1".into());
-            }
             set("mini_gop_size", "1");
             set("bitrate_mini_gop_size", "1");
             set("lookahead_frames", "1");
@@ -625,7 +641,7 @@ impl State {
             let first = *self.input_times.front()?;
             let missing = u64::try_from(self.reorder - self.packets).ok()?;
             self.packets += 1;
-            return Some(first?.saturating_sub(period(&self.info).saturating_mul(missing)));
+            return Some(first?.saturating_sub(period(&self.input).saturating_mul(missing)));
         }
         self.input_times.pop_front()?
     }
@@ -636,9 +652,10 @@ impl State {
         buffer: &gst::BufferRef,
         number: u32,
     ) -> Result<Result<SourceFrame, Error>, gst::FlowError> {
-        let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &self.info)
+        let info = self.input.info();
+        let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, info)
             .map_err(|_| gst::FlowError::Error)?;
-        let format = self.info.format();
+        let format = info.format();
         let mut planes: [Vec<u16>; 3] = Default::default();
         for (plane, samples) in (0..frame.n_planes()).zip(&mut planes) {
             let width = usize::try_from(frame.comp_width(plane)).unwrap_or_default();
@@ -676,12 +693,8 @@ fn ten_bits(word: u32) -> u16 {
     (word & 0x3ff) as u16
 }
 
-fn period(info: &VideoInfo) -> gst::ClockTime {
-    let rate = info.fps();
-    match (u64::try_from(rate.numer()), u64::try_from(rate.denom())) {
-        (Ok(numerator @ 1..), Ok(denominator)) => gst::ClockTime::SECOND * denominator / numerator,
-        _ => caps::FALLBACK_PERIOD,
-    }
+fn period(input: &VideoCodecState<'static, Readable>) -> gst::ClockTime {
+    caps::period(input.info()).unwrap_or(caps::FALLBACK_PERIOD)
 }
 
 fn content(input: &VideoCodecState<'static, Readable>, timing_info: bool) -> ContentDescription {
@@ -742,7 +755,7 @@ fn code_point(value: u32) -> u8 {
 }
 
 /// The fields that the base class does not add.
-fn output_caps(info: &VideoInfo) -> gst::Caps {
+fn output_caps(info: &gst_video::VideoInfo) -> gst::Caps {
     let bit_depth = info.comp_depth(0);
     let chroma_format = match info.format() {
         VideoFormat::Gray8 | VideoFormat::Gray10Le32 => "4:0:0",

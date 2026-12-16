@@ -195,6 +195,17 @@ fn caps_describe_the_stream_and_change_only_with_it() {
 }
 
 #[test]
+fn monochrome_video_has_no_chroma_bit_depth() {
+    let unit = &units("syn-masked-mono-128x96-q150.ivf")[0];
+    let mut harness = harness(&format!("{UNITS},bit-depth-chroma=(uint)8"));
+    harness.push(buffer(unit)).unwrap();
+    let caps = harness.sinkpad().unwrap().current_caps().unwrap();
+    let structure = caps.structure(0).unwrap();
+    assert_eq!(structure.get("chroma-format"), Ok("4:0:0"));
+    assert!(!structure.has_field("bit-depth-chroma"));
+}
+
+#[test]
 fn a_discontinuity_keeps_the_description_of_the_stream() {
     let units = units("syn-mlayer2-crossref-8bit.obu");
     let types = |unit: &[u8]| {
@@ -291,16 +302,23 @@ fn no_interruption_changes_the_next_stream() {
             } else {
                 let segment = gst::FormattedSegment::<gst::ClockTime>::new();
                 harness.push_event(gst::event::Segment::new(&segment));
-                output(&mut harness);
             }
             harness.push(input).unwrap();
             let context = format!("{interruption} after {} bytes", partial.len());
             // Each unit goes out when the next one starts.
-            let result = output(&mut harness);
-            assert!(
-                result.ends_with(&next[..next.len() - 1]),
-                "{context}: {result:?}"
-            );
+            let mut expected = next[..next.len() - 1].to_vec();
+            let unit = match partial.len() {
+                // A delimiter alone is a complete unit, but only the end of the stream shows it.
+                2 if interruption != "flush" => &partial[..2],
+                // The delimiter of the second unit shows that the first one is complete.
+                length if length > first[0].len() + 1 => &first[0],
+                // The last byte can belong to an incomplete OBU of the first unit.
+                _ => &[],
+            };
+            if !unit.is_empty() {
+                expected.insert(0, unit.to_vec());
+            }
+            assert_eq!(output(&mut harness), expected, "{context}");
             harness.push_event(gst::event::Eos::new());
             assert_eq!(output(&mut harness), next[next.len() - 1..], "{context}");
         }

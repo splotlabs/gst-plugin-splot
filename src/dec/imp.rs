@@ -50,6 +50,8 @@ impl Default for Settings {
 struct Shown {
     layer: (ExtendedLayerId, EmbeddedLayerId),
     unit: u32,
+    /// The unit has a timestamp of its own.
+    has_pts: bool,
     /// The latest timestamp from upstream that a picture used.
     pts: gst::ClockTime,
     time: gst::ClockTime,
@@ -382,9 +384,11 @@ impl State {
     ///
     /// A container can store several units in one record with one timestamp. The first picture
     /// that the decoder shows from the record has this time, and the others follow later pictures.
+    /// `has_pts` is `false` for a unit that has only the timestamp of its record.
     fn time(
         &mut self,
         picture: &Picture,
+        has_pts: bool,
         duration: Option<gst::ClockTime>,
         segment: &gst::Segment,
     ) -> Option<gst::ClockTime> {
@@ -403,6 +407,7 @@ impl State {
             self.shown.push(Shown {
                 layer,
                 unit,
+                has_pts,
                 pts,
                 time,
             });
@@ -410,7 +415,9 @@ impl State {
         };
         if last.unit != unit {
             last.unit = unit;
-            last.time = if pts > last.pts {
+            let is_repeated = has_pts && last.has_pts && pts == last.pts;
+            last.has_pts = has_pts;
+            last.time = if pts > last.pts || is_repeated {
                 last.pts = pts;
                 pts.max(last.time)
             } else {
@@ -589,14 +596,17 @@ impl SplotDec {
     fn show(&self, picture: &Picture) -> Result<gst::FlowSuccess, gst::FlowError> {
         let obj = self.obj();
         let info = self.negotiate(picture)?;
-        let duration = duration(picture, &info);
+        let duration = caps::period(&info).or_else(|| from_props(picture.props().duration));
+        let frame = obj.frame(unit_number(picture).cast_signed());
+        let has_pts = frame
+            .as_ref()
+            .is_some_and(|frame| frame.pts().or(frame.dts()).is_some());
         let time = match self.state().as_mut() {
-            Some(state) => state.time(picture, duration, &obj.input_segment()),
+            Some(state) => state.time(picture, has_pts, duration, &obj.input_segment()),
             None => return Err(gst::FlowError::Flushing),
         };
         self.update_latency(picture, time, duration.unwrap_or(caps::FALLBACK_PERIOD));
-        let number = unit_number(picture);
-        if let Some(mut frame) = obj.frame(number.cast_signed()) {
+        if let Some(mut frame) = frame {
             frame.set_pts(time);
             obj.allocate_output_frame(&mut frame, None)?;
             let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;
@@ -709,15 +719,6 @@ impl SplotDec {
         };
         gst::info!(CAT, imp = self, "The latency is now {latency}");
         self.obj().set_latency(latency, latency);
-    }
-}
-
-/// The duration of `picture` from the frame rate or from its unit.
-fn duration(picture: &Picture, info: &gst_video::VideoInfo) -> Option<gst::ClockTime> {
-    let fps = info.fps();
-    match (u64::try_from(fps.numer()), u64::try_from(fps.denom())) {
-        (Ok(rate @ 1..), Ok(scale)) => Some(gst::ClockTime::SECOND * scale / rate),
-        _ => from_props(picture.props().duration),
     }
 }
 

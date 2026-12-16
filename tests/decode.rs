@@ -170,6 +170,8 @@ fn known_timestamps_have_priority_over_the_frame_rate() {
     let in_order = units("syn-frame-sef-families-64x64.ivf");
     let times = [Some(0), Some(5), None, Some(47)];
     assert_eq!(decode(&in_order, &times), [0, 5, 45, 47]);
+    let repeated = [Some(0), Some(5), Some(5), Some(47)];
+    assert_eq!(decode(&in_order, &repeated), [0, 5, 5, 47]);
 
     // The decoder shows the pictures of this stream in another order than it gets them.
     let reordered = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
@@ -450,9 +452,10 @@ fn the_pictures_in_work_keep_the_properties_of_the_old_caps() {
     pipeline.set_state(gst::State::Null).unwrap();
     let rates = samples.iter().map(|sample| {
         let info = VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
-        (info.fps().numer(), info.par().numer())
+        (info.fps(), info.par())
     });
-    let expected = [[(25, 25); 4], [(50, 25); 4]].concat();
+    let properties = |rate| (gst::Fraction::new(rate, 1), gst::Fraction::new(rate, 24));
+    let expected = [[properties(25); 4], [properties(50); 4]].concat();
     assert_eq!(rates.collect::<Vec<_>>(), expected);
 }
 
@@ -552,7 +555,9 @@ fn no_end_of_decoding_keeps_input_or_invalidates_output() {
         }
         let output = pull_samples(&mut harness);
         let element = harness.element().unwrap();
-        element.set_state(gst::State::Null).unwrap();
+        if end == "stop" {
+            element.set_state(gst::State::Null).unwrap();
+        }
         for (index, input) in inputs.iter().enumerate() {
             assert_eq!(
                 std::sync::Arc::strong_count(input),
@@ -560,6 +565,7 @@ fn no_end_of_decoding_keeps_input_or_invalidates_output() {
                 "{end}, unit {index}"
             );
         }
+        element.set_state(gst::State::Null).unwrap();
         drop((harness, element));
         // The pictures stay valid without the decoder.
         for ((buffer, info), (_, expected)) in output.iter().zip(&expected) {

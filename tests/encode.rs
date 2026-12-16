@@ -470,6 +470,7 @@ fn unsupported_settings_fail_at_negotiation() {
     let progressive = raw_caps("I420", 64, 48);
     let interlaced = format!("{progressive},interlace-mode=interleaved");
     let no_rate = progressive.replace("25/1", "0/1");
+    let variable_rate = format!("{no_rate},max-framerate=30/1");
     let cases = [
         ("rate-control=vbr", &progressive, "bitrate"),
         ("rate-control=constant-qp qp=300", &progressive, "qp 300"),
@@ -490,7 +491,13 @@ fn unsupported_settings_fail_at_negotiation() {
             &progressive,
             "501",
         ),
+        (
+            "low-delay=true preset-overrides=lookahead_frames=12",
+            &progressive,
+            "low-delay",
+        ),
         ("rate-control=cbr bitrate=100", &no_rate, "frame rate"),
+        ("rate-control=cbr bitrate=100", &variable_rate, "frame rate"),
         ("", &interlaced, "interlaced"),
     ];
     for (properties, caps, expected) in cases {
@@ -563,6 +570,34 @@ fn new_caps_come_after_the_old_packets() {
     let sizes = decoded_sizes(&output);
     assert_eq!(sizes[..5], [(64, 48); 5]);
     assert_eq!(sizes[5..], [(32, 32); 3]);
+}
+
+#[test]
+fn a_stop_during_a_caps_change_keeps_the_old_caps() {
+    let caps = raw_caps("I420", 64, 48);
+    let event = |caps: &str| gst::event::Caps::new(&caps.parse().unwrap());
+    let mut harness = encoder("", &caps);
+    let push = |harness: &mut Harness, range: std::ops::Range<u64>| {
+        for index in range {
+            let buffer = picture(&info(&caps), index, 0).0;
+            harness.push(buffer).unwrap();
+        }
+    };
+    push(&mut harness, 0..5);
+    // The next element does not take the old packets.
+    let pad = harness.sinkpad().unwrap();
+    pad.set_active(false).unwrap();
+    harness.push_event(event(&raw_caps("I420", 32, 32)));
+    pad.set_active(true).unwrap();
+    harness.push_event(event(&caps));
+    push(&mut harness, 5..8);
+    assert!(harness.push_event(gst::event::Eos::new()));
+    let output = pull_all(&mut harness);
+    let pts: Vec<_> = output.iter().map(|buffer| buffer.pts().unwrap()).collect();
+    assert_eq!(pts, [5, 6, 7].map(|index| FRAME * index));
+    assert_eq!(decoded_sizes(&output), [(64, 48); 3]);
+    let caps = pad.current_caps().unwrap();
+    assert_eq!(caps.structure(0).unwrap().get("width"), Ok(64));
 }
 
 #[test]

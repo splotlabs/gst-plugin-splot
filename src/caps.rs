@@ -31,6 +31,18 @@ pub(crate) const RAW_FORMATS: [gst_video::VideoFormat; 10] = {
 pub(crate) const FALLBACK_PERIOD: gst::ClockTime =
     gst::ClockTime::from_nseconds(1_000_000_000 / 30);
 
+/// The duration of a picture when the frame rate is constant. With a variable rate, `fps` is the
+/// maximum.
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+pub(crate) fn period(info: &gst_video::VideoInfo) -> Option<gst::ClockTime> {
+    let rate = info.fps();
+    let is_variable = info.flags().contains(gst_video::VideoFlags::VARIABLE_FPS);
+    match (u64::try_from(rate.numer()), u64::try_from(rate.denom())) {
+        (Ok(rate @ 1..), Ok(scale)) if !is_variable => Some(gst::ClockTime::SECOND * scale / rate),
+        _ => None,
+    }
+}
+
 /// Complete temporal units, one for each buffer.
 pub(crate) fn units() -> gst::caps::Builder<gst::caps::NoFeature> {
     annexb().field("alignment", "tu")
@@ -64,7 +76,9 @@ pub(crate) fn set_samples(
 ) {
     structure.set("bit-depth-luma", bit_depth);
     structure.set("chroma-format", chroma_format);
-    if chroma_format != "4:0:0" {
+    if chroma_format == "4:0:0" {
+        structure.remove_field("bit-depth-chroma");
+    } else {
         structure.set("bit-depth-chroma", bit_depth);
     }
 }
