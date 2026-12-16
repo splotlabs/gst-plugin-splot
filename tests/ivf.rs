@@ -107,6 +107,41 @@ fn records_keep_their_bytes_and_timestamps() {
 }
 
 #[test]
+fn repeated_and_large_timestamps_stay_unchanged() {
+    let units = units(OLK);
+    let second = 1_000_000_000;
+    for (time_base, times, expected) in [
+        (
+            (1, 25),
+            [0, 1, 1, 2],
+            [0, 40_000_000, 40_000_000, 80_000_000],
+        ),
+        (
+            (4_000_000_000, 4_000_000_000),
+            [0, 1, 4_000_000_000, 5_000_000_000],
+            [0, second, 4_000_000_000 * second, 5_000_000_000 * second],
+        ),
+    ] {
+        let records: Vec<_> = times.into_iter().zip(units.iter().cloned()).collect();
+        let (output, _) = read(&ivf(*b"AV02", time_base, 0, &records), 1000);
+        let times: Vec<_> = output.iter().map(|buffer| buffer.pts().unwrap()).collect();
+        assert_eq!(times, expected.map(gst::ClockTime::from_nseconds));
+    }
+}
+
+#[test]
+fn the_next_header_replaces_the_duration() {
+    let mut harness = ivfparse();
+    let pad = harness.element().unwrap().static_pad("src").unwrap();
+    for (count, expected) in [(250, Some(10)), (0, None)] {
+        let file = ivf(*b"AV02", (1, 25), count, &records(OLK));
+        harness.push(buffer(&file)).unwrap();
+        let expected = expected.map(gst::ClockTime::from_seconds);
+        assert_eq!(pad.query_duration::<gst::ClockTime>(), expected);
+    }
+}
+
+#[test]
 fn a_file_of_the_splot_encoder_keeps_its_packets() {
     let mut config = Config::new(64, 64);
     config.preset = Preset::new(10).unwrap();
@@ -161,6 +196,7 @@ fn caps_have_the_header_fields() {
     let cases = [
         ((1, 25), ",framerate=25/1"),
         ((1001, 30_000), ",framerate=30000/1001"),
+        ((2, 1999), ",framerate=1999/2"),
         // The units of a clock are not a frame rate.
         ((1, 1000), ""),
         ((1, 90_000), ""),

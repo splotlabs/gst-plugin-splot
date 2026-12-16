@@ -23,8 +23,9 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-/// A faster time base is the unit of a clock and not the duration of a picture.
-const MAX_FRAME_RATE: u64 = 999;
+/// A time base of this rate or a faster one is the unit of a clock and not the duration of a
+/// picture.
+const CLOCK_RATE: u64 = 1000;
 
 #[derive(Default)]
 struct State {
@@ -216,14 +217,14 @@ impl SplotIvfParse {
                 .field("width", i32::from(header.width))
                 .field("height", i32::from(header.height));
         }
-        if let Some(rate) = frame_rate(&header) {
+        let rate = frame_rate(&header);
+        if let Some(rate) = rate {
             stream = stream.field("framerate", rate);
-            if let Some(duration) = timestamp(&header, header.frame_count.into())
-                && header.frame_count > 0
-            {
-                parse.set_duration(duration, 0);
-            }
         }
+        let duration = rate
+            .filter(|_| header.frame_count > 0)
+            .and_then(|_| timestamp(&header, header.frame_count.into()));
+        parse.set_duration(duration, 0);
         let stream = stream.build();
         if parse.src_pad().current_caps().as_ref() != Some(&stream) {
             parse.src_pad().push_event(gst::event::Caps::new(&stream));
@@ -291,15 +292,15 @@ fn timestamp(header: &IvfHeader, ticks: u64) -> Option<gst::ClockTime> {
     if header.timebase_numerator == 0 || header.timebase_denominator == 0 {
         return None;
     }
-    let ticks = ticks.checked_mul(header.timebase_numerator.into())?;
-    gst::ClockTime::SECOND.mul_div_floor(ticks, header.timebase_denominator.into())
+    let numerator = gst::ClockTime::from_seconds(header.timebase_numerator.into());
+    numerator.mul_div_floor(ticks, header.timebase_denominator.into())
 }
 
 /// The frame rate when the time base is the duration of one picture.
 fn frame_rate(header: &IvfHeader) -> Option<gst::Fraction> {
     let scale = u64::from(header.timebase_numerator);
     let rate = u64::from(header.timebase_denominator);
-    (rate <= scale * MAX_FRAME_RATE)
+    (rate < scale * CLOCK_RATE)
         .then(|| caps::fraction(rate, scale))
         .flatten()
 }
