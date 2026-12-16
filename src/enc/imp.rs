@@ -155,7 +155,10 @@ impl ObjectImpl for SplotEnc {
                 ),
                 glib::ParamSpecInt::builder("initial-buffer")
                     .nick("Initial decoder buffer")
-                    .blurb("Level of the decoder buffer before the first picture in ms (-1 = half)")
+                    .blurb(
+                        "Level of the decoder buffer before the first picture in ms \
+                         (-1 = half, maximum: the value of buffer)",
+                    )
                     .minimum(-1)
                     .default_value(defaults.initial_buffer)
                     .mutable_ready()
@@ -171,7 +174,8 @@ impl ObjectImpl for SplotEnc {
                     "lookahead",
                     "Lookahead",
                     "Number of pictures that the encoder reads before it codes the first of them \
-                     (0 = the value of the preset). It sets the latency",
+                     (0 = the value of the preset). It sets the latency, and it must not be \
+                     less than the mini-GOP size, which is 8 for most settings",
                     0..=u8::MAX.into(),
                     defaults.lookahead,
                 ),
@@ -587,6 +591,9 @@ impl Settings {
             config.preset_overrides.push(change);
         };
         if self.low_delay {
+            if self.lookahead > 1 {
+                return Err("low-delay=true needs lookahead 0 or 1".into());
+            }
             set("mini_gop_size", "1");
             set("bitrate_mini_gop_size", "1");
             set("lookahead_frames", "1");

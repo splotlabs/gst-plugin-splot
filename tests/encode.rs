@@ -11,11 +11,12 @@ mod common;
 use common::{UNITS, bytes, harness, messages, pull_all};
 use gst::prelude::*;
 use gst_check::Harness;
-use gst_video::{VideoFormat, VideoFrameFlags, VideoInfo, VideoMeta};
+use gst_video::{VideoFormat, VideoFrameFlags, VideoFrameRef, VideoInfo, VideoMeta};
 use splot_encode::{
-    BitDepth, ChromaSamplePosition, Config, Encoder, Packet, PixelFormat, Preset, RateControlMode,
-    SourceFrame,
+    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, Encoder, MasteringDisplay, Packet,
+    PixelFormat, Preset, RateControlMode, SourceFrame,
 };
+use std::sync::{Arc, Mutex};
 
 const FRAME: gst::ClockTime = gst::ClockTime::from_mseconds(40);
 /// The output order differs from the input order.
@@ -94,6 +95,48 @@ fn picture(info: &VideoInfo, index: u64, margin: usize) -> (gst::Buffer, [Vec<u1
     (buffer, planes)
 }
 
+/// The events and the packets of `harness` in the order in which they leave the element.
+fn record(harness: &Harness) -> Arc<Mutex<Vec<String>>> {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let pad = harness.element().unwrap().static_pad("src").unwrap();
+    let mask = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
+    let output = Arc::clone(&order);
+    pad.add_probe(mask, move |_, info| {
+        let entry = match &info.data {
+            Some(gst::PadProbeData::Buffer(buffer)) => {
+                format!("packet {}", buffer.pts().unwrap().mseconds() / 40)
+            }
+            Some(gst::PadProbeData::Event(event)) => match event.view() {
+                gst::EventView::Caps(caps) => {
+                    let width = caps.caps().structure(0).unwrap().get::<i32>("width");
+                    format!("width {}", width.unwrap())
+                }
+                _ if gst_video::ForceKeyUnitEvent::is(event) => "key unit".to_owned(),
+                _ => return gst::PadProbeReturn::Ok,
+            },
+            _ => return gst::PadProbeReturn::Ok,
+        };
+        output.lock().unwrap().push(entry);
+        gst::PadProbeReturn::Ok
+    })
+    .unwrap();
+    order
+}
+
+/// A copy of the picture without a `VideoMeta`.
+fn default_layout(info: &VideoInfo, picture: &gst::Buffer) -> gst::Buffer {
+    let mut output = gst::Buffer::with_size(info.size()).unwrap();
+    {
+        let output = output.get_mut().unwrap();
+        output.set_pts(picture.pts());
+        output.set_duration(picture.duration());
+        let picture = VideoFrameRef::from_buffer_ref_readable(picture, info).unwrap();
+        let mut output = VideoFrameRef::from_buffer_ref_writable(output, info).unwrap();
+        picture.copy(&mut output).unwrap();
+    }
+    output
+}
+
 fn info(caps: &str) -> VideoInfo {
     common::init();
     VideoInfo::from_caps(&caps.parse::<gst::Caps>().unwrap()).unwrap()
@@ -145,6 +188,7 @@ fn assert_same(output: &[gst::Buffer], packets: &[Packet]) {
     for (buffer, packet) in output.iter().zip(packets) {
         assert!(bytes(buffer) == packet.data, "packet {}", packet.pts);
         assert_eq!(buffer.pts(), Some(FRAME * packet.pts));
+        assert_eq!(buffer.dts(), buffer.pts());
         assert_eq!(buffer.duration(), Some(FRAME));
         let is_delta = buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
         assert_eq!(is_delta, !packet.random_access, "packet {}", packet.pts);
@@ -196,11 +240,16 @@ fn packets_are_the_ones_of_the_rust_encoder() {
         if !matches!(chroma, PixelFormat::Yuv420 | PixelFormat::Yuv422) {
             config.content.chroma_sample_position = None;
         }
-        for margin in [0, 13] {
+        for margin in [Some(0), Some(13), None] {
             let mut harness = encoder("", &caps);
             let mut pictures = Vec::new();
             for index in 0..10 {
-                let (buffer, planes) = picture(&info, index, margin);
+                let (buffer, planes) = picture(&info, index, margin.unwrap_or_default());
+                let buffer = if margin.is_some() {
+                    buffer
+                } else {
+                    default_layout(&info, &buffer)
+                };
                 harness.push(buffer).unwrap();
                 pictures.push(planes);
             }
@@ -209,6 +258,88 @@ fn packets_are_the_ones_of_the_rust_encoder() {
             assert_same(&output, &reference(&config, pictures, None));
             assert_eq!(decoded_sizes(&output), [(65, 49); 10], "{format}");
         }
+    }
+}
+
+#[test]
+fn the_rate_control_is_the_one_of_the_rust_encoder() {
+    let caps = raw_caps("I420", 64, 48);
+    let info = info(&caps);
+    let buffered = "bitrate=300 buffer=800";
+    for (properties, rate_control) in [
+        (
+            "rate-control=constant-qp qp=90".to_owned(),
+            RateControlMode::ConstantQp { qp: 90 },
+        ),
+        ("crf=40".to_owned(), RateControlMode::Crf { crf: 40 }),
+        (
+            format!("rate-control=capped-crf crf=30 {buffered}"),
+            RateControlMode::CappedCrf {
+                crf: 30,
+                max_bitrate_kbps: 300,
+                buffer_ms: 800,
+                initial_ms: 400,
+            },
+        ),
+        (
+            "rate-control=vbr bitrate=200".to_owned(),
+            RateControlMode::Vbr { bitrate_kbps: 200 },
+        ),
+        (
+            format!("rate-control=cbr {buffered} initial-buffer=100"),
+            RateControlMode::Cbr {
+                bitrate_kbps: 300,
+                buffer_ms: 800,
+                initial_ms: 100,
+            },
+        ),
+    ] {
+        let mut harness = encoder(&format!("{properties} threads=2"), &caps);
+        let output = encode(&mut harness, &caps, 10);
+        let mut config = config(64, 48);
+        config.rate_control = rate_control;
+        let pictures = (0..10).map(|index| picture(&info, index, 0).1).collect();
+        assert_same(&output, &reference(&config, pictures, None));
+        assert_eq!(decoded_sizes(&output), [(64, 48); 10], "{properties}");
+    }
+}
+
+#[test]
+fn the_stream_describes_the_colors_of_the_caps() {
+    let caps = "video/x-raw,format=I420_10LE,width=64,height=48,framerate=25/1,\
+                pixel-aspect-ratio=4/3,colorimetry=bt2100-pq,chroma-site=cosited,\
+                mastering-display-info=\
+                (string)35400:14600:8500:39850:6550:2300:15635:16450:10000000:50,\
+                content-light-level=(string)1000:400";
+    let mut hdr = config(64, 48);
+    hdr.bit_depth = BitDepth::Ten;
+    hdr.content.color_primaries = 9;
+    hdr.content.transfer_characteristics = 16;
+    hdr.content.matrix_coefficients = 9;
+    hdr.content.chroma_sample_position = Some(ChromaSamplePosition::TopLeft);
+    hdr.content.sample_aspect_ratio = Some((4, 3));
+    // The caps give red first.
+    hdr.content.mastering_display = Some(MasteringDisplay {
+        primaries: [(8500, 39850), (6550, 2300), (35400, 14600)],
+        white_point: (15635, 16450),
+        luminance_max: 10_000_000,
+        luminance_min: 50,
+    });
+    hdr.content.content_light_level = Some(ContentLightLevel {
+        max_cll: 1000,
+        max_fall: 400,
+    });
+    let full_range = raw_caps("I420_10LE", 64, 48).replace("bt709", "1:3:5:1");
+    let mut full_range_config = config(64, 48);
+    full_range_config.bit_depth = BitDepth::Ten;
+    full_range_config.content.full_range = true;
+    for (caps, config) in [(caps, hdr), (&full_range, full_range_config)] {
+        let mut harness = encoder("", caps);
+        let output = encode(&mut harness, caps, 2);
+        let info = info(caps);
+        let pictures = (0..2).map(|index| picture(&info, index, 0).1).collect();
+        assert_same(&output, &reference(&config, pictures, None));
+        assert_eq!(decoded_sizes(&output), [(64, 48); 2]);
     }
 }
 
@@ -268,6 +399,11 @@ fn reordered_packets_have_increasing_decoding_timestamps() {
         .map(|index| FRAME * (index + u64::from(reorder)))
         .collect();
     assert_eq!(pts, expected);
+    // The segment moves too, so each picture keeps its running time.
+    let pad = harness.sinkpad().unwrap();
+    let event = pad.sticky_event::<gst::event::Segment>(0).unwrap();
+    let segment = event.segment().downcast_ref::<gst::ClockTime>().unwrap();
+    assert_eq!(segment.to_running_time(pts[0]), Some(gst::ClockTime::ZERO));
     assert_eq!(decoded_sizes(&output).len(), 20);
 }
 
@@ -291,27 +427,42 @@ fn repeated_and_unknown_timestamps_do_not_lose_pictures() {
 
 #[test]
 fn a_key_unit_request_gives_a_keyframe() {
+    use gst_video::{DownstreamForceKeyUnitEvent as Downstream, UpstreamForceKeyUnitEvent as Up};
     let caps = raw_caps("I420", 64, 48);
     let info = info(&caps);
-    let mut harness = encoder("", &caps);
-    let mut pictures = Vec::new();
-    for index in 0..12 {
-        if index == 5 {
-            let event = gst_video::UpstreamForceKeyUnitEvent::builder().build();
-            assert!(harness.push_upstream_event(event));
+    // For a request without a time, the base class sends its event with the next keyframe that
+    // goes out. The first keyframe goes out with picture 7.
+    let now = Up::builder().build();
+    let later = Up::builder().running_time(FRAME * 9).build();
+    let from_source = Downstream::builder().running_time(FRAME * 9).build();
+    for (position, event) in [(9, now), (0, later), (9, from_source)] {
+        let mut harness = encoder("", &caps);
+        let order = record(&harness);
+        let mut pictures = Vec::new();
+        for index in 0..20 {
+            if index == position {
+                assert!(if event.is_upstream() {
+                    harness.push_upstream_event(event.clone())
+                } else {
+                    harness.push_event(event.clone())
+                });
+            }
+            let (buffer, planes) = picture(&info, index, 0);
+            harness.push(buffer).unwrap();
+            pictures.push(planes);
         }
-        let (buffer, planes) = picture(&info, index, 0);
-        harness.push(buffer).unwrap();
-        pictures.push(planes);
+        assert!(harness.push_event(gst::event::Eos::new()));
+        let output = pull_all(&mut harness);
+        assert_same(&output, &reference(&config(64, 48), pictures, Some(9)));
+        let keys = output
+            .iter()
+            .filter(|buffer| !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
+            .map(|buffer| buffer.pts().unwrap());
+        assert_eq!(keys.collect::<Vec<_>>(), [gst::ClockTime::ZERO, FRAME * 9]);
+        let mut expected: Vec<_> = (0..20).map(|index| format!("packet {index}")).collect();
+        expected.insert(9, "key unit".to_owned());
+        assert_eq!(*order.lock().unwrap(), expected);
     }
-    assert!(harness.push_event(gst::event::Eos::new()));
-    let output = pull_all(&mut harness);
-    assert_same(&output, &reference(&config(64, 48), pictures, Some(5)));
-    let keys = output
-        .iter()
-        .filter(|buffer| !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
-        .map(|buffer| buffer.pts().unwrap());
-    assert_eq!(keys.collect::<Vec<_>>(), [gst::ClockTime::ZERO, FRAME * 5]);
 }
 
 #[test]
@@ -333,6 +484,12 @@ fn unsupported_settings_fail_at_negotiation() {
             "no_such_field",
         ),
         ("lookahead=2", &progressive, "lookahead_frames"),
+        ("low-delay=true lookahead=12", &progressive, "low-delay"),
+        (
+            "rate-control=cbr bitrate=100 buffer=500 initial-buffer=501",
+            &progressive,
+            "501",
+        ),
         ("rate-control=cbr bitrate=100", &no_rate, "frame rate"),
         ("", &interlaced, "interlaced"),
     ];
@@ -365,13 +522,16 @@ fn latency_is_the_delay_of_the_encoder() {
         assert!(is_live);
         // The harness adds no latency.
         assert_eq!(minimum, FRAME * frames, "{properties}");
+        let mut packets = 0;
         for index in 0..20 {
             harness.push(picture(&info, index, 0).0).unwrap();
             for buffer in pull_all(&mut harness) {
                 let held = FRAME * index - buffer.pts().unwrap();
                 assert!(held <= minimum, "{properties}: {held}");
+                packets += 1;
             }
         }
+        assert!(packets >= 20 - frames, "{properties}: {packets}");
     }
 }
 
@@ -379,6 +539,7 @@ fn latency_is_the_delay_of_the_encoder() {
 fn new_caps_come_after_the_old_packets() {
     let (large, small) = (raw_caps("I420", 64, 48), raw_caps("I420", 32, 32));
     let mut harness = encoder("", &large);
+    let order = record(&harness);
     let buffers = |caps, range: std::ops::Range<u64>| {
         let info = info(caps);
         range.map(move |index| picture(&info, index, 0).0)
@@ -387,13 +548,8 @@ fn new_caps_come_after_the_old_packets() {
         harness.push(buffer).unwrap();
     }
     harness.set_src_caps_str(&small);
-    let width = |harness: &Harness| {
-        let caps = harness.sinkpad().unwrap().current_caps().unwrap();
-        caps.structure(0).unwrap().get::<i32>("width").unwrap()
-    };
     let mut output = pull_all(&mut harness);
     assert_eq!(output.len(), 5);
-    assert_eq!(width(&harness), 32);
     for buffer in buffers(&small, 5..8) {
         harness.push(buffer).unwrap();
     }
@@ -401,6 +557,9 @@ fn new_caps_come_after_the_old_packets() {
     output.extend(pull_all(&mut harness));
     let pts: Vec<_> = output.iter().map(|buffer| buffer.pts().unwrap()).collect();
     assert_eq!(pts, (0..8).map(|index| FRAME * index).collect::<Vec<_>>());
+    let mut expected: Vec<_> = (0..8).map(|index| format!("packet {index}")).collect();
+    expected.insert(5, "width 32".to_owned());
+    assert_eq!(*order.lock().unwrap(), expected);
     let sizes = decoded_sizes(&output);
     assert_eq!(sizes[..5], [(64, 48); 5]);
     assert_eq!(sizes[5..], [(32, 32); 3]);
