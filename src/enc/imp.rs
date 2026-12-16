@@ -27,9 +27,6 @@ static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     )
 });
 
-/// The duration of a picture when the caps have no frame rate.
-const FALLBACK_PERIOD: gst::ClockTime = gst::ClockTime::from_nseconds(1_000_000_000 / 30);
-
 #[derive(Debug, Clone)]
 struct Settings {
     preset: u32,
@@ -676,7 +673,7 @@ fn period(info: &VideoInfo) -> gst::ClockTime {
     let rate = info.fps();
     match (u64::try_from(rate.numer()), u64::try_from(rate.denom())) {
         (Ok(numerator @ 1..), Ok(denominator)) => gst::ClockTime::SECOND * denominator / numerator,
-        _ => FALLBACK_PERIOD,
+        _ => caps::FALLBACK_PERIOD,
     }
 }
 
@@ -746,9 +743,9 @@ fn output_caps(info: &VideoInfo) -> gst::Caps {
         VideoFormat::Y42b | VideoFormat::I42210le => "4:2:2",
         _ => "4:4:4",
     };
-    caps::units()
-        .field("chroma-format", chroma_format)
-        .field("bit-depth-luma", bit_depth)
-        .field_if("bit-depth-chroma", bit_depth, chroma_format != "4:0:0")
-        .build()
+    let mut caps = caps::units().build();
+    for structure in caps.make_mut().iter_mut() {
+        caps::set_samples(structure, bit_depth, chroma_format);
+    }
+    caps
 }

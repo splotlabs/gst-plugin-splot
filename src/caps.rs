@@ -26,6 +26,11 @@ pub(crate) const RAW_FORMATS: [gst_video::VideoFormat; 10] = {
     ]
 };
 
+/// The duration of a picture in the latency when nothing gives the frame rate.
+#[cfg(any(feature = "decoder", feature = "encoder"))]
+pub(crate) const FALLBACK_PERIOD: gst::ClockTime =
+    gst::ClockTime::from_nseconds(1_000_000_000 / 30);
+
 /// Complete temporal units, one for each buffer.
 pub(crate) fn units() -> gst::caps::Builder<gst::caps::NoFeature> {
     annexb().field("alignment", "tu")
@@ -50,6 +55,20 @@ pub(crate) fn annexb() -> gst::caps::Builder<gst::caps::NoFeature> {
     gst::Caps::builder(MEDIA_TYPE).field("stream-format", "annexb")
 }
 
+/// Sets the fields of the sample format.
+#[cfg(any(feature = "parser", feature = "encoder"))]
+pub(crate) fn set_samples(
+    structure: &mut gst::StructureRef,
+    bit_depth: u32,
+    chroma_format: &'static str,
+) {
+    structure.set("bit-depth-luma", bit_depth);
+    structure.set("chroma-format", chroma_format);
+    if chroma_format != "4:0:0" {
+        structure.set("bit-depth-chroma", bit_depth);
+    }
+}
+
 /// H.273 code points and range as colorimetry. `None` when the stream specifies nothing.
 #[cfg(any(feature = "parser", feature = "decoder"))]
 pub(crate) fn colorimetry(
@@ -62,7 +81,8 @@ pub(crate) fn colorimetry(
     let primaries = VideoColorPrimaries::from_iso(primaries.into());
     let transfer = gst_video::VideoTransferFunction::from_iso(transfer.into());
     let matrix = VideoColorMatrix::from_iso(matrix.into());
-    let known = primaries != VideoColorPrimaries::Unknown
+    let known = full_range
+        || primaries != VideoColorPrimaries::Unknown
         || transfer != gst_video::VideoTransferFunction::Unknown
         || matrix != VideoColorMatrix::Unknown;
     let range = if full_range {

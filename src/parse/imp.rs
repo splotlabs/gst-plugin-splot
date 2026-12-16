@@ -304,17 +304,13 @@ fn describe(info: &StreamInfo, structure: &mut gst::StructureRef) {
         BitDepthIdc::Eight => 8,
         BitDepthIdc::Ten => 10,
     };
-    structure.set("bit-depth-luma", bit_depth);
     let chroma_format = match info.chroma_format {
         ChromaFormatIdc::Monochrome => "4:0:0",
         ChromaFormatIdc::Yuv420 => "4:2:0",
         ChromaFormatIdc::Yuv422 => "4:2:2",
         ChromaFormatIdc::Yuv444 => "4:4:4",
     };
-    structure.set("chroma-format", chroma_format);
-    if info.chroma_format != ChromaFormatIdc::Monochrome {
-        structure.set("bit-depth-chroma", bit_depth);
-    }
+    caps::set_samples(structure, bit_depth, chroma_format);
     if let Some((width, height)) = info.aspect_ratio.and_then(|ratio| ratio.derived_sar())
         && let Some(ratio) = caps::fraction(width.into(), height.into())
     {

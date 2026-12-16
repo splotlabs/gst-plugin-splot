@@ -63,6 +63,8 @@ struct State {
     newest: Option<(u32, Option<gst::ClockTime>)>,
     /// The latest picture of each layer.
     shown: Vec<Shown>,
+    /// The last unit of the previous segment, until a later unit shows a picture.
+    segment_end: Option<u32>,
     input: VideoCodecState<'static, Readable>,
     /// The format of the previous picture.
     output: Option<Output>,
@@ -221,9 +223,15 @@ impl VideoDecoderImpl for SplotDec {
         &self,
         input: &VideoCodecState<'static, Readable>,
     ) -> Result<(), gst::LoggableError> {
-        if let Some(state) = self.state().as_mut() {
-            state.input = input.clone();
-            state.output = None;
+        if self.state().is_some() {
+            // The pictures in work have the properties of the previous caps.
+            if let Err(error) = self.drain() {
+                gst::debug!(CAT, imp = self, "Cannot show the pictures in work: {error}");
+            }
+            if let Some(state) = self.state().as_mut() {
+                state.input = input.clone();
+                state.output = None;
+            }
             return Ok(());
         }
         let settings = *self.settings();
@@ -250,11 +258,15 @@ impl VideoDecoderImpl for SplotDec {
             .map_err(|error| gst::loggable_error!(CAT, "Cannot open the decoder: {error}"))?;
         let frame_delay = frame_delay.resolve(threads.resolve()).get();
         gst::info!(CAT, imp = self, "{settings:?}, frame delay {frame_delay}");
+        // The base class keeps the latency of the previous start.
+        self.obj()
+            .set_latency(gst::ClockTime::ZERO, gst::ClockTime::ZERO);
         *self.state() = Some(State {
             decoder,
             frame_delay: u32::try_from(frame_delay).unwrap_or(u32::MAX),
             newest: None,
             shown: Vec::new(),
+            segment_end: None,
             input: input.clone(),
             output: None,
             latency: gst::ClockTime::ZERO,
@@ -266,7 +278,8 @@ impl VideoDecoderImpl for SplotDec {
     fn handle_frame(&self, frame: VideoCodecFrame) -> Result<gst::FlowSuccess, gst::FlowError> {
         let number = frame.system_frame_number();
         // Only the first unit of a container record has the timestamp of the record.
-        let pts = frame.pts().or_else(|| self.state().as_ref()?.newest?.1);
+        let pts = frame.pts().or(frame.dts());
+        let pts = pts.or_else(|| self.state().as_ref()?.newest?.1);
         let props = DataProps::default()
             .with_user_data(number.into())
             .with_pts(to_props(pts))
@@ -275,6 +288,8 @@ impl VideoDecoderImpl for SplotDec {
         drop(frame);
         let data = input.map_readable().map_err(|_| gst::FlowError::Error)?;
 
+        // After a failed push the decoder still needs the unit as a reference.
+        let mut flow = Ok(gst::FlowSuccess::Ok);
         let mut is_sent = false;
         loop {
             let result = {
@@ -284,16 +299,16 @@ impl VideoDecoderImpl for SplotDec {
                 state.advance(&data, props, &mut is_sent)
             };
             match result {
-                Ok(Some(picture)) => self.show(&picture)?,
+                Ok(Some(picture)) => flow = flow.and(self.show(&picture)),
                 Ok(None) if is_sent => break,
                 // The decoder has room for the unit now.
-                Ok(None) => continue,
+                Ok(None) => {}
                 Err(error) => return self.recover(&error),
-            };
+            }
         }
         let in_work = self.state().as_ref().map_or(0, |state| state.frame_delay);
         self.release_frames(|held| number.wrapping_sub(held) > in_work + MAX_HELD_UNITS);
-        Ok(gst::FlowSuccess::Ok)
+        flow
     }
 
     /// Shows the pictures that need no more input. The references stay, because the next unit
@@ -303,7 +318,19 @@ impl VideoDecoderImpl for SplotDec {
     }
 
     fn finish(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
-        self.end_stream()
+        let flow = self.end_stream();
+        if let Err(error) = flow
+            && !matches!(error, gst::FlowError::Flushing | gst::FlowError::Eos)
+        {
+            // No element upstream gets the result of the last pictures.
+            gst::element_imp_error!(
+                self,
+                gst::StreamError::Failed,
+                ("The next element does not accept the decoded video."),
+                ["{error}"]
+            );
+        }
+        flow
     }
 
     fn flush(&self) -> bool {
@@ -312,6 +339,13 @@ impl VideoDecoderImpl for SplotDec {
     }
 
     fn sink_event(&self, event: gst::Event) -> bool {
+        if event.type_() == gst::EventType::Segment
+            && let Some(state) = self.state().as_mut()
+            && let Some((newest, pts)) = &mut state.newest
+        {
+            state.segment_end = Some(*newest);
+            *pts = None;
+        }
         // No unit after these events refers to a unit before them.
         if matches!(
             event.type_(),
@@ -352,10 +386,18 @@ impl State {
         &mut self,
         picture: &Picture,
         duration: Option<gst::ClockTime>,
+        segment: &gst::Segment,
     ) -> Option<gst::ClockTime> {
-        let pts = from_props(picture.props().pts)?;
+        let start = || {
+            duration?;
+            segment.downcast_ref::<gst::ClockTime>()?.start()
+        };
+        let pts = from_props(picture.props().pts).or_else(start)?;
         let layer = (picture.extended_layer_id(), picture.embedded_layer_id());
         let unit = unit_number(picture);
+        if self.segment_end.take_if(|end| unit > *end).is_some() {
+            self.shown.clear();
+        }
         let Some(last) = self.shown.iter_mut().find(|shown| shown.layer == layer) else {
             let time = pts;
             self.shown.push(Shown {
@@ -452,6 +494,7 @@ impl SplotDec {
             state.decoder.flush();
             state.newest = None;
             state.shown.clear();
+            state.segment_end = None;
         }
     }
 
@@ -548,12 +591,10 @@ impl SplotDec {
         let info = self.negotiate(picture)?;
         let duration = duration(picture, &info);
         let time = match self.state().as_mut() {
-            Some(state) => state.time(picture, duration),
+            Some(state) => state.time(picture, duration, &obj.input_segment()),
             None => return Err(gst::FlowError::Flushing),
         };
-        if let Some(duration) = duration {
-            self.update_latency(picture, time, duration);
-        }
+        self.update_latency(picture, time, duration.unwrap_or(caps::FALLBACK_PERIOD));
         let number = unit_number(picture);
         if let Some(mut frame) = obj.frame(number.cast_signed()) {
             frame.set_pts(time);
@@ -563,14 +604,24 @@ impl SplotDec {
             return obj.finish_frame(frame);
         }
         // A unit with several layers shows one picture for each layer. The base class takes only
-        // one picture for each unit.
+        // one picture for each unit, so the other ones need the same clip to the segment here.
+        let duration = from_props(picture.props().duration).or(duration);
+        let (mut start, mut end) = (time, time.opt_saturating_add(duration));
+        if let Some(segment) = obj.output_segment().downcast_ref::<gst::ClockTime>()
+            && time.is_some()
+        {
+            match segment.clip(start, end) {
+                Some(clipped) => (start, end) = clipped,
+                None => return Ok(gst::FlowSuccess::Ok),
+            }
+        }
         let mut buffer = obj
             .allocate_output_buffer()
-            .map_err(|_| gst::FlowError::Error)?;
+            .map_err(|_| self.flow_error(gst::FlowError::Error))?;
         let output = buffer.make_mut();
         copy(picture, output, &info)?;
-        output.set_pts(time);
-        output.set_duration(from_props(picture.props().duration));
+        output.set_pts(start);
+        output.set_duration(end.opt_saturating_sub(start).or(duration));
         obj.src_pad().push(buffer)
     }
 
@@ -596,20 +647,39 @@ impl SplotDec {
             size(output.height)?,
             Some(&input),
         )?;
-        let mut info = gst_video::VideoInfo::builder_from_info(codec_state.info());
-        info = info
-            .colorimetry_if_some(output.colorimetry.as_ref())
+        let color = output
+            .colorimetry
+            .unwrap_or_else(|| codec_state.info().colorimetry());
+        let color = complete_color(color, codec_state.info());
+        let info = gst_video::VideoInfo::builder_from_info(codec_state.info())
+            .colorimetry(&color)
             .chroma_site_if_some(output.chroma_site)
             .par_if_some(output.aspect_ratio)
-            .fps_if_some(output.frame_rate);
-        let info = info.build().map_err(|_| gst::FlowError::NotNegotiated)?;
+            .fps_if_some(output.frame_rate)
+            .build()
+            .map_err(|_| gst::FlowError::NotNegotiated)?;
         gst::info!(CAT, imp = self, "The output is now {info:?}");
         codec_state.set_info(info.clone());
-        obj.negotiate(codec_state)?;
+        obj.negotiate(codec_state)
+            .map_err(|error| self.flow_error(error))?;
         if let Some(state) = self.state().as_mut() {
             state.output = Some(output);
         }
         Ok(info)
+    }
+
+    /// The result of a failed step that a flush can also interrupt.
+    fn flow_error(&self, error: gst::FlowError) -> gst::FlowError {
+        if self
+            .obj()
+            .src_pad()
+            .pad_flags()
+            .contains(gst::PadFlags::FLUSHING)
+        {
+            gst::FlowError::Flushing
+        } else {
+            error
+        }
     }
 
     /// A unit arrives at its timestamp plus the latency from upstream. The decoder adds the time
@@ -716,4 +786,22 @@ fn copy(
         }
     }
     Ok(())
+}
+
+/// Adds the matrix that `GStreamer` assumes for the size of `info` when the stream gives only the
+/// other colors. `GStreamer` ignores all colors of YUV video without a matrix.
+fn complete_color(
+    color: gst_video::VideoColorimetry,
+    info: &gst_video::VideoInfo,
+) -> gst_video::VideoColorimetry {
+    use gst_video::{VideoColorMatrix, VideoColorRange, VideoInfo};
+    if !info.is_yuv()
+        || color.range() == VideoColorRange::Unknown
+        || color.matrix() != VideoColorMatrix::Unknown
+    {
+        return color;
+    }
+    let default = VideoInfo::builder(info.format(), info.width(), info.height()).build();
+    let matrix = default.map_or(VideoColorMatrix::Bt709, |info| info.colorimetry().matrix());
+    gst_video::VideoColorimetry::new(color.range(), matrix, color.transfer(), color.primaries())
 }
