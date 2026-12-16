@@ -150,6 +150,25 @@ fn unknown_and_repeated_timestamps_do_not_lose_pictures() {
 }
 
 #[test]
+fn known_timestamps_have_priority_over_the_frame_rate() {
+    let units = units("syn-frame-sef-families-64x64.ivf");
+    let ms = gst::ClockTime::from_mseconds;
+    // The frame rate gives 40 ms for a picture.
+    let inputs = [Some(0), Some(5), None, Some(47)];
+    let expected = [0, 5, 45, 47].map(|time| Some(ms(time)));
+    let mut harness = decoder(1);
+    for (unit, time) in units.iter().zip(inputs) {
+        let mut input = buffer(unit);
+        input.get_mut().unwrap().set_pts(time.map(ms));
+        harness.push(input).unwrap();
+    }
+    harness.push_event(gst::event::Eos::new());
+    let output = pull_all(&mut harness);
+    let times: Vec<_> = output.iter().map(|buffer| buffer.pts()).collect();
+    assert_eq!(times, expected);
+}
+
+#[test]
 fn a_layer_selection_gives_one_picture_for_each_unit() {
     let extended = |layer| {
         let layer = ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(layer));

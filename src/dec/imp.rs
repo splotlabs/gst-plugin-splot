@@ -50,6 +50,8 @@ impl Default for Settings {
 struct Shown {
     layer: (ExtendedLayerId, EmbeddedLayerId),
     unit: u32,
+    /// The latest timestamp from upstream that a picture used.
+    pts: gst::ClockTime,
     time: gst::ClockTime,
 }
 
@@ -57,7 +59,7 @@ struct State {
     decoder: Decoder,
     /// The number of temporal units that the decoder works on at the same time.
     frame_delay: u32,
-    /// The latest unit and its timestamp.
+    /// The latest unit, and its timestamp or the one of the latest unit that had one.
     newest: Option<(u32, Option<gst::ClockTime>)>,
     /// The latest picture of each layer.
     shown: Vec<Shown>,
@@ -263,7 +265,8 @@ impl VideoDecoderImpl for SplotDec {
 
     fn handle_frame(&self, frame: VideoCodecFrame) -> Result<gst::FlowSuccess, gst::FlowError> {
         let number = frame.system_frame_number();
-        let pts = frame.pts();
+        // Only the first unit of a container record has the timestamp of the record.
+        let pts = frame.pts().or_else(|| self.state().as_ref()?.newest?.1);
         let props = DataProps::default()
             .with_user_data(number.into())
             .with_pts(to_props(pts))
@@ -343,30 +346,34 @@ impl State {
 
     /// The presentation time of `picture`, which is the next one of its layer in display order.
     ///
-    /// A container can store hidden pictures together with the picture before them. Their units
-    /// then have the time of that earlier picture or no time.
+    /// A container can store several units in one record with one timestamp. The first picture
+    /// that the decoder shows from the record has this time, and the others follow later pictures.
     fn time(
         &mut self,
         picture: &Picture,
         duration: Option<gst::ClockTime>,
     ) -> Option<gst::ClockTime> {
-        let pts = from_props(picture.props().pts);
+        let pts = from_props(picture.props().pts)?;
         let layer = (picture.extended_layer_id(), picture.embedded_layer_id());
         let unit = unit_number(picture);
         let Some(last) = self.shown.iter_mut().find(|shown| shown.layer == layer) else {
-            let time = pts?;
-            self.shown.push(Shown { layer, unit, time });
+            let time = pts;
+            self.shown.push(Shown {
+                layer,
+                unit,
+                pts,
+                time,
+            });
             return Some(time);
         };
         if last.unit != unit {
-            let period = duration.unwrap_or_default();
-            // Half a period is more than the rounding errors of the timestamps.
-            last.time = match pts {
-                Some(pts) if pts > last.time.saturating_add(period / 2) => pts,
-                None if duration.is_none() => return None,
-                _ => last.time.saturating_add(period),
-            };
             last.unit = unit;
+            last.time = if pts > last.pts {
+                last.pts = pts;
+                pts.max(last.time)
+            } else {
+                last.time.saturating_add(duration.unwrap_or_default())
+            };
         }
         Some(last.time)
     }
