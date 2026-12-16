@@ -72,6 +72,8 @@ fn an_aligned_unit_goes_out_before_the_next_input() {
         // An older base class removes the duration before the element gets the buffer.
         let has_duration = gst::version() >= (1, 28, 0, 0);
         assert_eq!(output.duration(), input.duration().filter(|_| has_duration));
+        let is_delta = output.flags().contains(gst::BufferFlags::DELTA_UNIT);
+        assert_eq!(is_delta, index > 0);
     }
     harness.push_event(gst::event::Eos::new());
     assert!(harness.try_pull().is_none());
@@ -97,11 +99,21 @@ fn a_restart_does_not_invent_decoding_timestamps() {
 fn aligned_input_with_several_units_is_split_and_keeps_one_timestamp() {
     let units = units("syn-2seq-crop-intra-64x64.obu");
     let mut harness = harness(UNITS);
-    harness.push(timed_buffer(&units.concat(), 3)).unwrap();
+    let mut input = timed_buffer(&units.concat(), 3);
+    input
+        .get_mut()
+        .unwrap()
+        .set_dts(100 * gst::ClockTime::MSECOND);
+    let mut input_dts = input.dts();
+    harness.push(input).unwrap();
     let output = pull_all(&mut harness);
     assert_eq!(output.iter().map(|b| bytes(b)).collect::<Vec<_>>(), units);
     assert_eq!(output[0].pts(), Some(120 * gst::ClockTime::MSECOND));
     assert_eq!(output[1].pts(), None);
+    for buffer in &output {
+        assert_eq!(buffer.dts(), input_dts.take());
+        assert_eq!(buffer.duration(), None);
+    }
 }
 
 #[test]

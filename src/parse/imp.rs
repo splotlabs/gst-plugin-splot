@@ -243,6 +243,10 @@ impl BaseParseImpl for SplotParse {
             } else {
                 buffer.set_flags(gst::BufferFlags::DELTA_UNIT);
             }
+            if unit.len < buffer.size() {
+                // The base class derives the next decoding timestamp from the duration.
+                buffer.set_duration(gst::ClockTime::NONE);
+            }
         }
         parse.set_min_frame_size(1);
         let len = u32::try_from(unit.len).map_err(|_| gst::FlowError::Error)?;
