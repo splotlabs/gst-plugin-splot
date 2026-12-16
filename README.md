@@ -270,6 +270,21 @@ CI runs these commands with Rust 1.100.0 and:
 
 CI does not test Linux on Arm, macOS on Intel, output on a display, or `gst-play-1.0`.
 
+### Measure
+
+`examples/measure.rs` compares the elements with the Rust decoder and encoder that they use. It
+prints a checksum of the pictures and timestamps of each path, so a difference in the output is
+visible:
+
+```bash
+cargo run --release --example measure -- test.ivf
+cargo run --release --example measure -- test.ivf --frame-delay 1
+cargo run --release --example measure -- test.ivf --encode 60
+```
+
+The comment at the start of the file describes the paths and the values. Close other programs
+first, and compare only values from the same run.
+
 ### Use a local Splot
 
 To test a change of Splot, tell Cargo to use the crates of your checkout for one command:
