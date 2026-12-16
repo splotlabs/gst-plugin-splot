@@ -34,21 +34,21 @@ gst-base = { package = "gstreamer-base", version = "0.25", optional = true }
 gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_20"], optional = true }
 
 # One revision for all Splot crates. See "Use a local Splot" in README.md.
-splot-decode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
-splot-encode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
-splot-parser = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
-splot-recon = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
-splot-validate = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae", optional = true }
+splot-decode = { git = "https://github.com/splotlabs/splot", rev = "c2688f601", optional = true }
+splot-encode = { git = "https://github.com/splotlabs/splot", rev = "c2688f601", optional = true }
+splot-parser = { git = "https://github.com/splotlabs/splot", rev = "c2688f601", optional = true }
+splot-recon = { git = "https://github.com/splotlabs/splot", rev = "c2688f601", optional = true }
+splot-validate = { git = "https://github.com/splotlabs/splot", rev = "c2688f601", optional = true }
 
 [dev-dependencies]
 gst-app = { package = "gstreamer-app", version = "0.25" }
 gst-check = { package = "gstreamer-check", version = "0.25" }
 gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_20"] }
-splot-decode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
-splot-encode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
-splot-parser = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
-splot-recon = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
-splot-validate = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
+splot-decode = { git = "https://github.com/splotlabs/splot", rev = "c2688f601" }
+splot-encode = { git = "https://github.com/splotlabs/splot", rev = "c2688f601" }
+splot-parser = { git = "https://github.com/splotlabs/splot", rev = "c2688f601" }
+splot-recon = { git = "https://github.com/splotlabs/splot", rev = "c2688f601" }
+splot-validate = { git = "https://github.com/splotlabs/splot", rev = "c2688f601" }
 
 [build-dependencies]
 gst-plugin-version-helper = "0.8"
