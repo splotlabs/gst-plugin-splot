@@ -40,17 +40,21 @@ pub(crate) fn register(plugin: &gst::Plugin) -> Result<(), glib::BoolError> {
         Some("av2,obu"),
         Some(&stream.clone()),
         move |typefind| {
+            // The length can be unknown, so a binary search finds the largest readable prefix.
+            let (mut readable, mut missing) = (0, MAX_PROBE_BYTES + 1);
             let mut size = typefind.length().map_or(MAX_PROBE_BYTES, |length| {
                 u32::try_from(length).map_or(MAX_PROBE_BYTES, |length| length.min(MAX_PROBE_BYTES))
             });
-            while size > 0 {
-                if let Some(prefix) = typefind.peek(0, size) {
-                    if starts_av2(prefix) {
-                        typefind.suggest(gst::TypeFindProbability::Likely, &stream);
-                    }
-                    return;
+            while readable < size {
+                if typefind.peek(0, size).is_some() {
+                    readable = size;
+                } else {
+                    missing = size;
                 }
-                size /= 2;
+                size = readable.midpoint(missing);
+            }
+            if typefind.peek(0, readable).is_some_and(starts_av2) {
+                typefind.suggest(gst::TypeFindProbability::Likely, &stream);
             }
         },
     )
