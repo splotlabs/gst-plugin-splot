@@ -8,7 +8,10 @@ use gst::subclass::prelude::*;
 use gst_base::subclass::BaseTransformMode;
 use gst_base::subclass::prelude::*;
 use splot_validate::splot_parser::splot_core::span::ByteOffset;
-use splot_validate::{Diagnostic, Severity, ValidationOptions, ValidationSession};
+use splot_validate::{
+    Diagnostic, DiagnosticCounts, Severity, ValidationCoverage, ValidationOptions,
+    ValidationSession,
+};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
@@ -41,10 +44,13 @@ impl Default for Settings {
 struct State {
     settings: Settings,
     session: ValidationSession,
-    /// The number of bytes in the session.
+    /// The totals before the last discontinuity.
+    earlier: (DiagnosticCounts, ValidationCoverage),
+    /// The number of bytes in the stream.
     offset: u64,
     /// The number of findings that are not omitted.
     reported: usize,
+    has_failed: bool,
 }
 
 #[derive(Default)]
@@ -196,22 +202,24 @@ impl BaseTransformImpl for SplotValidate {
         &self,
         buffer: &gst::Buffer,
     ) -> Result<gst::FlowSuccess, gst::FlowError> {
-        if buffer.flags().contains(gst::BufferFlags::DISCONT) {
-            self.reset();
-        }
         let data = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
         let (findings, failure) = {
             let mut state = self.state();
             let state = state.as_mut().ok_or(gst::FlowError::Flushing)?;
+            if state.has_failed {
+                return Err(gst::FlowError::Error);
+            }
+            if buffer.flags().contains(gst::BufferFlags::DISCONT) {
+                state.earlier = state.sums();
+                state.session.reset();
+            }
             let offset = ByteOffset::new(state.offset);
             if let Err(error) = state.session.check_unit(&data, offset) {
                 gst::debug!(CAT, imp = self, "Buffer at byte {offset}: {error}");
             }
             state.offset += data.len() as u64;
             let result = (state.take_findings(), state.failure());
-            if result.1.is_some() {
-                *state = State::new(state.settings);
-            }
+            state.has_failed = result.1.is_some();
             result
         };
         self.report(&findings);
@@ -245,7 +253,8 @@ impl SplotValidate {
     fn finish(&self) {
         let (findings, failure, totals) = {
             let mut guard = self.state();
-            let Some(state) = guard.as_mut().filter(|state| state.offset > 0) else {
+            let is_open = |state: &&mut State| state.offset > 0 && !state.has_failed;
+            let Some(state) = guard.as_mut().filter(is_open) else {
                 return;
             };
             state.session.finish();
@@ -255,6 +264,7 @@ impl SplotValidate {
                 state.totals("end-of-stream"),
             );
             *state = State::new(state.settings);
+            state.has_failed = result.1.is_some();
             result
         };
         self.report(&findings);
@@ -313,9 +323,24 @@ impl State {
         Self {
             settings,
             session: ValidationSession::new(ValidationOptions::default(), limit),
+            earlier: Default::default(),
             offset: 0,
             reported: 0,
+            has_failed: false,
         }
+    }
+
+    fn sums(&self) -> (DiagnosticCounts, ValidationCoverage) {
+        let (mut counts, mut coverage) = self.earlier;
+        let (new_counts, new_coverage) = (self.session.counts(), self.session.coverage());
+        counts.errors += new_counts.errors;
+        counts.warnings += new_counts.warnings;
+        counts.info += new_counts.info;
+        coverage.checked_obus += new_coverage.checked_obus;
+        coverage.malformed_units += new_coverage.malformed_units;
+        let end = new_coverage.last_checked_obu_end;
+        coverage.last_checked_obu_end = end.or(coverage.last_checked_obu_end);
+        (counts, coverage)
     }
 
     /// The new findings, up to the limit for the stream.
@@ -329,13 +354,12 @@ impl State {
 
     /// The totals when the stream must fail.
     fn failure(&self) -> Option<gst::Structure> {
-        let is_acceptable = self.session.counts().is_acceptable(self.settings.strict);
+        let is_acceptable = self.sums().0.is_acceptable(self.settings.strict);
         (self.settings.fail_on_error && !is_acceptable).then(|| self.totals("failed"))
     }
 
     fn totals(&self, completion: &str) -> gst::Structure {
-        let counts = self.session.counts();
-        let coverage = self.session.coverage();
+        let (counts, coverage) = self.sums();
         let all = counts.errors + counts.warnings + counts.info;
         let checked_bytes = coverage.last_checked_obu_end.map_or(0, ByteOffset::get);
         gst::Structure::builder("splot-validation")

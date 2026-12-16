@@ -9,13 +9,14 @@
 mod common;
 
 use common::{FIXTURES, UNITS, buffer, bytes, harness, messages, pull_all, timed_buffer, units};
+use gst::prelude::*;
 use gst_check::Harness;
 use splot_encode::{Config, Encoder, SourceFrame};
 use splot_parser::Obus;
 use splot_parser::splot_core::span::ByteOffset;
 use splot_parser::splot_core::types::ObuType;
 use splot_validate::{
-    Diagnostic, ValidationLimits, ValidationOptions, ValidationReport, Validator,
+    Diagnostic, ValidationLimits, ValidationOptions, ValidationReport, ValidationSession, Validator,
 };
 
 const NAME: &str = "syn-mlayer2-crossref-8bit.obu";
@@ -152,14 +153,32 @@ fn a_truncated_unit_does_not_stop_the_checks() {
     let native =
         Validator::new(false).validate_reader_with_evidence(&file[..], &options, limits, || false);
 
+    // The element does not see the header of the file and of the records.
+    let mut starts = vec![0];
+    for unit in &units {
+        starts.push(starts.last().unwrap() + 12 + unit.len() as u64);
+    }
+    let without_headers = |finding: &Diagnostic| {
+        let mut finding = finding.clone();
+        let in_file = finding.byte_offset.unwrap().get();
+        let headers = starts.iter().filter(|start| 32 + **start < in_file);
+        let offset = in_file - 32 - 12 * headers.count() as u64;
+        finding.byte_offset = Some(ByteOffset::new(offset));
+        finding.message = finding
+            .message
+            .replace(&format!("byte {in_file}"), &format!("byte {offset}"));
+        expected(&finding)
+    };
+
     let mut output = run("", &units);
     let totals = output.pop().unwrap();
-    let rules = |structure: &gst::Structure| structure.get::<String>("rule-id").unwrap();
-    let expected: Vec<_> = native.report.diagnostics.iter().map(expected).collect();
-    assert_eq!(
-        output.iter().map(rules).collect::<Vec<_>>(),
-        expected.iter().map(rules).collect::<Vec<_>>()
-    );
+    let native_output: Vec<_> = native
+        .report
+        .diagnostics
+        .iter()
+        .map(without_headers)
+        .collect();
+    assert_eq!(output, native_output);
     assert_eq!(totals.get("malformed-units"), Ok(1u64));
     assert_eq!(totals.get("checked-obus"), Ok(native.coverage.checked_obus));
     assert_eq!(totals.get("errors"), Ok(native.counts.errors as u64));
@@ -184,12 +203,26 @@ fn the_limit_applies_to_the_stream() {
     assert_eq!(run("post-messages=false", &stream).len(), 0);
 }
 
+fn with_error() -> Vec<Vec<u8>> {
+    let mut streams = damaged().into_iter();
+    streams
+        .find(|units| !native(units).is_conformant())
+        .unwrap()
+}
+
+#[test]
+fn only_complete_units_are_accepted() {
+    let harness = validator("");
+    let caps = harness.sinkpad().unwrap().current_caps().unwrap();
+    assert_eq!(caps, UNITS.parse::<gst::Caps>().unwrap());
+    let sink = harness.element().unwrap().static_pad("sink").unwrap();
+    let bytes = common::BYTE_STREAM.parse::<gst::Caps>().unwrap();
+    assert!(!sink.query_accept_caps(&bytes));
+}
+
 #[test]
 fn a_failure_stops_the_stream() {
-    let with_error = damaged()
-        .into_iter()
-        .find(|units| !native(units).is_conformant())
-        .unwrap();
+    let with_error = with_error();
     let with_warning = without_last_frame();
     assert!(native(&with_warning).is_conformant());
     assert_eq!(native(&with_warning).warnings().count(), 1);
@@ -203,19 +236,38 @@ fn a_failure_stops_the_stream() {
     ];
     for (units, properties, must_fail) in cases {
         let mut harness = validator(properties);
-        let result = units
+        let passed = units
             .iter()
-            .try_for_each(|unit| harness.push(buffer(unit)).map(drop));
-        assert!(must_fail || result.is_ok(), "{properties}");
-        harness.push_event(gst::event::Eos::new());
+            .take_while(|unit| harness.push(buffer(unit)).is_ok())
+            .count();
+        assert_eq!(pull_all(&mut harness).len(), passed, "{properties}");
+        let is_open = passed == units.len();
+        assert!(is_open || must_fail, "{properties}");
+        // The stream that follows does not restart the element.
+        assert!(harness.push_event(gst::event::StreamStart::new("next")));
+        assert!(
+            harness.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+                gst::ClockTime,
+            >::new()))
+        );
+        let result = harness.push(buffer(&units[0]));
+        assert_eq!(result.is_err(), must_fail, "{properties}");
         let messages = messages(&harness);
         let errors = messages
             .iter()
             .filter(|m| m.type_() == gst::MessageType::Error);
         assert_eq!(errors.count(), usize::from(must_fail), "{properties}");
-        let totals = messages.iter().filter(|m| m.has_name("splot-validation"));
-        let has_messages = !properties.contains("post-messages=false");
-        assert_eq!(totals.count(), usize::from(has_messages), "{properties}");
+        let completion: Vec<_> = messages
+            .iter()
+            .filter(|m| m.has_name("splot-validation"))
+            .map(|m| m.structure().unwrap().get::<String>("completion").unwrap())
+            .collect();
+        if properties.contains("post-messages=false") {
+            assert!(completion.is_empty(), "{properties}");
+        } else {
+            let expected = if must_fail { "failed" } else { "end-of-stream" };
+            assert_eq!(completion, [expected], "{properties}");
+        }
     }
 }
 
@@ -248,38 +300,73 @@ fn buffers_pass_unchanged() {
 }
 
 #[test]
-fn an_interrupted_stream_has_no_totals() {
+fn a_flush_drops_the_stream_before_it() {
     let units = units(NAME);
     let clean = run("", &units);
     let mut harness = validator("");
-    let push = |harness: &mut Harness, units: &[Vec<u8>]| {
-        for unit in units {
-            harness.push(buffer(unit)).unwrap();
-        }
-    };
-
-    push(&mut harness, &units[..1]);
+    for unit in with_error() {
+        harness.push(buffer(&unit)).unwrap();
+    }
+    assert_ne!(posted(&harness).len(), 0);
     assert!(harness.push_event(gst::event::FlushStart::new()));
     assert!(harness.push_event(gst::event::FlushStop::new(true)));
     let segment = gst::FormattedSegment::<gst::ClockTime>::new();
     assert!(harness.push_event(gst::event::Segment::new(&segment)));
     assert_eq!(posted(&harness).len(), 0);
 
-    push(&mut harness, &units[..1]);
-    let mut discont = buffer(&units[0]);
-    discont
-        .get_mut()
-        .unwrap()
-        .set_flags(gst::BufferFlags::DISCONT);
-    harness.push(discont).unwrap();
-    push(&mut harness, &units[1..]);
+    for unit in &units {
+        harness.push(buffer(unit)).unwrap();
+    }
     assert!(harness.push_event(gst::event::Eos::new()));
     assert_eq!(posted(&harness), clean);
-    assert_eq!(pull_all(&mut harness).len(), 2 + units.len());
 
     // The end of the stream has its checks once.
     assert!(harness.push_event(gst::event::StreamStart::new("next")));
     assert_eq!(posted(&harness).len(), 0);
+}
+
+#[test]
+fn the_totals_continue_after_a_discontinuity() {
+    let mut harness = validator("max-diagnostics=1");
+    let units = with_error();
+    let mut session = ValidationSession::new(ValidationOptions::default(), 1);
+    let bytes = units.concat();
+    session.check_unit(&bytes, ByteOffset::new(0)).unwrap();
+    let first = expected(&session.take_findings()[0]);
+    let part = session.counts();
+    session.finish();
+    let last = session.counts();
+    for _ in 0..3 {
+        for (index, unit) in units.iter().enumerate() {
+            let mut buffer = buffer(unit);
+            if index == 0 {
+                let buffer = buffer.get_mut().unwrap();
+                buffer.set_flags(gst::BufferFlags::DISCONT);
+            }
+            harness.push(buffer).unwrap();
+        }
+    }
+    let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+    assert!(harness.push_event(gst::event::Segment::new(&segment)));
+    assert!(harness.push_event(gst::event::Eos::new()));
+    let output = posted(&harness);
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0], first);
+    // Only the last part has the checks for the end of the stream.
+    let errors = (2 * part.errors + last.errors) as u64;
+    let warnings = (2 * part.warnings + last.warnings) as u64;
+    let info = (2 * part.info + last.info) as u64;
+    for (name, expected) in [
+        ("errors", errors),
+        ("warnings", warnings),
+        ("info", info),
+        ("omitted", errors + warnings + info - 1),
+        ("checked-obus", 3 * session.coverage().checked_obus),
+        ("checked-bytes", 3 * bytes.len() as u64),
+    ] {
+        assert_eq!(output[1].get(name), Ok(expected), "{name}");
+    }
+    assert_eq!(output[1].get("acceptable"), Ok(false));
 }
 
 #[test]
@@ -296,7 +383,6 @@ fn a_new_stream_ends_the_previous_one() {
 #[cfg(all(feature = "parser", feature = "encoder"))]
 #[test]
 fn pipelines_report_the_totals() {
-    use gst::prelude::*;
     common::init();
     let file = common::filesrc(&common::path(NAME));
     let descriptions = [
