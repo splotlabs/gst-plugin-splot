@@ -13,6 +13,8 @@ use common::{
     pull_all, samples, units,
 };
 use gst::prelude::*;
+use splot_encode::ivf::IvfWriter;
+use splot_encode::{Config, Encoder, Preset, SourceFrame};
 use splot_parser::UnitReader;
 
 const IVF: &str = "video/x-av2-ivf";
@@ -89,8 +91,11 @@ fn records_keep_their_bytes_and_timestamps() {
         let (output, messages) = read(&file, piece);
         assert_eq!(count(&messages, gst::MessageType::Error), 0);
         assert_eq!(output.len(), records.len());
+        let mut position = 32;
         for (buffer, (pts, payload)) in output.iter().zip(&records) {
             assert_eq!(bytes(buffer), *payload);
+            assert_eq!(buffer.offset(), position + 12);
+            position += 12 + payload.len() as u64;
             let expected = gst::ClockTime::from_nseconds(pts * 1_001_000_000_000 / 30_000);
             assert_eq!(buffer.pts(), Some(expected));
             assert_eq!(buffer.duration(), None);
@@ -99,6 +104,56 @@ fn records_keep_their_bytes_and_timestamps() {
         assert!(!is_delta(&output[0]));
         assert!(output.iter().any(is_delta));
     }
+}
+
+#[test]
+fn a_file_of_the_splot_encoder_keeps_its_packets() {
+    let mut config = Config::new(64, 64);
+    config.preset = Preset::new(10).unwrap();
+    config.frame_rate = (25, 1);
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    for index in 0..20 {
+        let luma = (0..64 * 64).map(|sample| (sample + index * 7) % 200);
+        let planes = [luma.collect(), vec![128; 32 * 32], vec![128; 32 * 32]];
+        let frame = SourceFrame::new(&config, index.into(), planes).unwrap();
+        encoder.send_frame(frame).unwrap();
+    }
+    encoder.flush().unwrap();
+    let mut writer = IvfWriter::new(Vec::new(), &config).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        writer.write_packet(&packet).unwrap();
+        packets.push(packet);
+    }
+    let (output, _) = read(&writer.finish().unwrap(), 1000);
+    assert_eq!((output.len(), packets.len()), (20, 20));
+    for (buffer, packet) in output.iter().zip(&packets) {
+        assert_eq!(bytes(buffer), packet.data);
+        let time = packet.pts * 40 * gst::ClockTime::MSECOND;
+        assert_eq!(buffer.pts(), Some(time));
+        let mut parser = harness("splotparse", BYTE_STREAM);
+        parser.push(common::buffer(&bytes(buffer))).unwrap();
+        parser.push_event(gst::event::Eos::new());
+        assert_eq!(pull_all(&mut parser).len(), 1);
+    }
+}
+
+#[test]
+fn a_flush_discards_the_partial_record() {
+    let records = records(OLK);
+    let file = ivf(*b"AV02", (1, 25), 0, &records);
+    let mut harness = ivfparse();
+    // The last record declares 100 MiB.
+    let large = [&file[..], &(100u32 << 20).to_le_bytes(), &[0; 8]].concat();
+    harness.push(buffer(&large)).unwrap();
+    assert_eq!(pull_all(&mut harness).len(), records.len());
+    harness.push_event(gst::event::FlushStart::new());
+    harness.push_event(gst::event::FlushStop::new(true));
+    let segment = gst::FormattedSegment::<gst::format::Bytes>::new();
+    harness.push_event(gst::event::Segment::new(&segment));
+    pull_all(&mut harness);
+    harness.push(buffer(&file)).unwrap();
+    assert_eq!(pull_all(&mut harness).len(), records.len());
 }
 
 #[test]
@@ -242,6 +297,9 @@ fn a_seek_starts_at_a_keyframe_before_the_target() {
     };
     let all = rest();
     assert_eq!(all.len(), records.len());
+    // The picture count of the header.
+    let duration = pipeline.query_duration::<gst::ClockTime>();
+    assert_eq!(duration, Some(gst::ClockTime::SECOND));
 
     let targets = [
         (2 * length + 1, 2 * sequence.len()),

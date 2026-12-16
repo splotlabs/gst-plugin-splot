@@ -34,6 +34,10 @@ struct State {
     upstream: Option<gst::Structure>,
     /// The layers with a frame since the last random access point.
     layers: Vec<(ExtendedLayerId, EmbeddedLayerId)>,
+    /// The configuration of the stream when all its layers have the same one.
+    info: Option<StreamInfo>,
+    /// Whether the input before the next frame was discarded.
+    is_interrupted: bool,
 }
 
 #[derive(Default)]
@@ -114,8 +118,18 @@ impl BaseParseImpl for SplotParse {
     }
 
     fn sink_event(&self, event: gst::Event) -> bool {
-        if let gst::EventView::Segment(segment) = event.view() {
-            self.state().is_timed = segment.segment().format() == gst::Format::Time;
+        match event.view() {
+            gst::EventView::Segment(segment) => {
+                self.state().is_timed = segment.segment().format() == gst::Format::Time;
+            }
+            gst::EventView::StreamStart(_) => {
+                // The base class sends this event before the last unit of the stream before it.
+                self.obj().drain();
+                self.state().info = None;
+            }
+            // The base class keeps the size that a discarded unit needed.
+            gst::EventView::FlushStop(_) => self.obj().set_min_frame_size(1),
+            _ => {}
         }
         self.parent_sink_event(event)
     }
@@ -157,7 +171,6 @@ impl BaseParseImpl for SplotParse {
         mut frame: gst_base::BaseParseFrame,
     ) -> Result<(gst::FlowSuccess, u32), gst::FlowError> {
         let parse = self.obj();
-        let is_new = frame.flags().contains(BaseParseFrameFlags::NEW_FRAME);
         let offset = frame.offset();
         let Some(buffer) = frame.buffer() else {
             return Ok((gst::FlowSuccess::Ok, 0));
@@ -167,7 +180,9 @@ impl BaseParseImpl for SplotParse {
         let size = u32::try_from(data.len()).map_err(|_| gst::FlowError::Error)?;
 
         let mut state = self.state();
-        if is_new {
+        // The base class does not set the flag when a new segment starts at the same offset.
+        if frame.flags().contains(BaseParseFrameFlags::NEW_FRAME) || state.is_interrupted {
+            state.is_interrupted = false;
             state.framer.reset(ByteOffset::new(offset));
             if is_discont {
                 state.parser.reset();
@@ -185,7 +200,9 @@ impl BaseParseImpl for SplotParse {
             }
             Ok(Framing::End) => return Ok((gst::FlowSuccess::Ok, size)),
             Err(error @ FramingError::Truncated { .. }) if !state.aligned => {
+                state.is_interrupted = true;
                 drop(state);
+                parse.set_min_frame_size(1);
                 gst::element_imp_warning!(
                     self,
                     gst::StreamError::Decode,
@@ -261,6 +278,15 @@ impl State {
                 self.layers.push(layer);
             }
         }
+        let mut infos = self
+            .layers
+            .iter()
+            .map(|&(x, m)| self.parser.stream_info(x, m));
+        // After a discontinuity the old description applies up to the next sequence header.
+        if let Some(Some(first)) = infos.next() {
+            let is_common = infos.all(|info| info == Some(first));
+            self.info = is_common.then_some(*first);
+        }
         Unit {
             len: data.len(),
             is_sync_point,
@@ -275,20 +301,10 @@ impl State {
         structure.set("stream-format", "annexb");
         structure.set("alignment", "tu");
         structure.set("parsed", true);
-        if let Some(info) = self.stream_info() {
+        if let Some(info) = &self.info {
             describe(info, &mut structure);
         }
         gst::Caps::builder_full().structure(structure).build()
-    }
-
-    /// The configuration of the stream when all its layers have the same one.
-    fn stream_info(&self) -> Option<&StreamInfo> {
-        let mut infos = self
-            .layers
-            .iter()
-            .map(|&(x, m)| self.parser.stream_info(x, m));
-        let first = infos.next()??;
-        infos.all(|info| info == Some(first)).then_some(first)
     }
 }
 

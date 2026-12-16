@@ -14,8 +14,9 @@ use common::{
 };
 use gst::prelude::*;
 use gst_check::Harness;
-use splot_parser::Parser;
 use splot_parser::splot_core::span::ByteOffset;
+use splot_parser::splot_core::types::ObuType;
+use splot_parser::{Obus, Parser};
 
 fn harness(caps: &str) -> Harness {
     common::harness("splotparse", caps)
@@ -69,9 +70,8 @@ fn an_aligned_unit_goes_out_before_the_next_input() {
         assert_eq!(bytes(&output), *unit);
         assert_eq!(output.pts(), input.pts());
         // An older base class removes the duration before the element gets the buffer.
-        if gst::version() >= (1, 28, 0, 0) {
-            assert_eq!(output.duration(), input.duration());
-        }
+        let has_duration = gst::version() >= (1, 28, 0, 0);
+        assert_eq!(output.duration(), input.duration().filter(|_| has_duration));
     }
     harness.push_event(gst::event::Eos::new());
     assert!(harness.try_pull().is_none());
@@ -102,6 +102,20 @@ fn aligned_input_with_several_units_is_split_and_keeps_one_timestamp() {
     assert_eq!(output.iter().map(|b| bytes(b)).collect::<Vec<_>>(), units);
     assert_eq!(output[0].pts(), Some(120 * gst::ClockTime::MSECOND));
     assert_eq!(output[1].pts(), None);
+}
+
+#[test]
+fn a_repeated_timestamp_does_not_change() {
+    let units = units("syn-mlayer2-crossref-8bit.obu");
+    let mut harness = harness(UNITS);
+    for index in [1, 1, 2] {
+        harness.push(timed_buffer(&units[0], index)).unwrap();
+    }
+    let time = |index: u64| Some(index * 40 * gst::ClockTime::MSECOND);
+    let output: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
+    assert_eq!([output[0], output[2]], [time(1), time(2)]);
+    // The base class removes a timestamp that is equal to the one before it.
+    assert!([None, time(1)].contains(&output[1]));
 }
 
 #[test]
@@ -169,6 +183,26 @@ fn caps_describe_the_stream_and_change_only_with_it() {
 }
 
 #[test]
+fn a_discontinuity_keeps_the_description_of_the_stream() {
+    let units = units("syn-mlayer2-crossref-8bit.obu");
+    let types = |unit: &[u8]| {
+        let obus = Obus::new(unit, ByteOffset::new(0));
+        obus.map(|obu| obu.unwrap().header.obu_type)
+            .collect::<Vec<_>>()
+    };
+    assert!(types(&units[0]).contains(&ObuType::SequenceHeader));
+    assert!(!types(&units[1]).contains(&ObuType::SequenceHeader));
+    let mut harness = harness(UNITS);
+    harness.push(buffer(&units[0])).unwrap();
+    let caps = harness.sinkpad().unwrap().current_caps();
+    let mut next = buffer(&units[1]);
+    next.get_mut().unwrap().set_flags(gst::BufferFlags::DISCONT);
+    harness.push(next).unwrap();
+    assert_eq!(harness.sinkpad().unwrap().current_caps(), caps);
+    assert!(caps.unwrap().structure(0).unwrap().has_field("width"));
+}
+
+#[test]
 fn layers_with_different_sizes_have_no_common_size() {
     let mut harness = harness(UNITS);
     harness
@@ -223,21 +257,55 @@ fn malformed_input_stops_the_stream() {
 }
 
 #[test]
-fn a_flush_discards_the_partial_unit() {
-    let units = units("syn-mlayer2-crossref-8bit.obu");
-    let stream = units.concat();
-    for partial in [1, 2, 3, 40, units[0].len() + 1] {
-        let mut harness = harness(BYTE_STREAM);
-        harness.push(buffer(&stream[..partial])).unwrap();
-        harness.push_event(gst::event::FlushStart::new());
-        harness.push_event(gst::event::FlushStop::new(true));
-        let segment = gst::FormattedSegment::<gst::format::Bytes>::new();
-        harness.push_event(gst::event::Segment::new(&segment));
-        output(&mut harness);
-        harness.push(buffer(&stream)).unwrap();
-        harness.push_event(gst::event::Eos::new());
-        assert_eq!(output(&mut harness), units, "after {partial} bytes");
+fn no_interruption_changes_the_next_stream() {
+    let first = units("syn-mlayer2-crossref-8bit.obu");
+    let stream = first.concat();
+    // The second unit declares an OBU of 100 MiB.
+    let large = [&first[0][..], &[1, 8, 0x80, 0x80, 0x80, 0x32, 0x10]].concat();
+    let next = units("syn-2seq-crop-intra-64x64.obu");
+    let partials = [1, 2, 3, 40, first[0].len() + 1].map(|length| &stream[..length]);
+    for partial in partials.into_iter().chain([&large[..]]) {
+        for interruption in ["flush", "segment", "discontinuity"] {
+            let mut harness = harness(BYTE_STREAM);
+            harness.push(buffer(partial)).unwrap();
+            if interruption == "flush" {
+                harness.push_event(gst::event::FlushStart::new());
+                harness.push_event(gst::event::FlushStop::new(true));
+            }
+            let mut input = buffer(&next.concat());
+            if interruption == "discontinuity" {
+                let input = input.get_mut().unwrap();
+                input.set_flags(gst::BufferFlags::DISCONT);
+            } else {
+                let segment = gst::FormattedSegment::<gst::ClockTime>::new();
+                harness.push_event(gst::event::Segment::new(&segment));
+                output(&mut harness);
+            }
+            harness.push(input).unwrap();
+            let context = format!("{interruption} after {} bytes", partial.len());
+            // Each unit goes out when the next one starts.
+            let result = output(&mut harness);
+            assert!(
+                result.ends_with(&next[..next.len() - 1]),
+                "{context}: {result:?}"
+            );
+            harness.push_event(gst::event::Eos::new());
+            assert_eq!(output(&mut harness), next[next.len() - 1..], "{context}");
+        }
     }
+}
+
+#[test]
+fn the_last_unit_goes_out_before_the_next_stream() {
+    let units = units("syn-mlayer2-crossref-8bit.obu");
+    let mut harness = harness(&format!("{BYTE_STREAM},framerate=25/1"));
+    harness.push(buffer(&units.concat())).unwrap();
+    assert_eq!(output(&mut harness), units[..units.len() - 1]);
+    harness.push_event(gst::event::StreamStart::new("next"));
+    assert_eq!(output(&mut harness), units[units.len() - 1..]);
+    let caps = harness.sinkpad().unwrap().current_caps().unwrap();
+    let rate = caps.structure(0).unwrap().get("framerate");
+    assert_eq!(rate, Ok(gst::Fraction::new(25, 1)));
 }
 
 #[test]
@@ -281,9 +349,16 @@ fn a_file_gives_the_same_units_again_after_a_seek_to_the_start() {
         ));
         let sink = appsink(&pipeline, "sink");
         let read = || {
+            let mut position = 0;
+            let unit = |sample: &gst::Sample| {
+                let buffer = sample.buffer().unwrap();
+                assert_eq!(buffer.offset(), position);
+                position += buffer.size() as u64;
+                bytes(buffer)
+            };
             samples(&pipeline, &sink)
                 .iter()
-                .map(|sample| bytes(sample.buffer().unwrap()))
+                .map(unit)
                 .collect::<Vec<_>>()
         };
         common::play(&pipeline);

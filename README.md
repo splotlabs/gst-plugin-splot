@@ -140,9 +140,12 @@ and the colors if the stream has them. An aligned unit goes out before the next 
 
 - A raw stream has no timestamps. When it also has no frame rate, give the rate:
   `filesrc location=test.av2 ! video/x-av2,stream-format=annexb,alignment=none,framerate=30/1 ! splotparse`.
-- Timestamps from upstream stay unchanged. Before GStreamer 1.28 the output has no duration.
+- Timestamps from upstream stay unchanged, with one exception. When two buffers in sequence have
+  the same timestamp, the second unit has none. Before GStreamer 1.28 the output has no duration.
+- The buffer offset is the position of the unit in the input of the element.
 - A raw file seeks only to its start. Use a container with timestamps for other positions.
-- An incomplete unit at the end of the stream gives a warning and no output.
+- An incomplete unit at the end of the stream gives a warning and no output. A unit larger than
+  256 MiB is an error.
 
 ### splotdec
 
@@ -162,7 +165,7 @@ GRAY10_LE32 for 10-bit video.
   asks for a keyframe. The units that it has in work at that time are lost.
 - The decoder copies each picture into a buffer of the next element. This also applies when that
   element keeps the buffer after the decoder stops.
-- The caps do not contain HDR metadata.
+- The caps do not contain HDR metadata or the scan type.
 
 ### splotenc
 
@@ -181,7 +184,9 @@ Accepts the formats of `splotdec`. Each output buffer is the temporal unit of on
 ### splotivfparse
 
 Reads an IVF file with the FourCC `AV02`. One record can contain several temporal units, so use
-`splotparse` after it. The timestamps come from the records. Seeks start at a keyframe.
+`splotparse` after it. The timestamps come from the records, and the buffer offset is the position
+of the data in the file. The frame rate is the time base of the file, if that gives less than 1000
+pictures in a second. Seeks start at a keyframe.
 
 ### splotvalidate
 

@@ -89,6 +89,14 @@ impl BaseParseImpl for SplotIvfParse {
         Ok(())
     }
 
+    fn sink_event(&self, event: gst::Event) -> bool {
+        // The base class keeps the size that a discarded record needed.
+        if event.type_() == gst::EventType::FlushStop {
+            self.obj().set_min_frame_size(1);
+        }
+        self.parent_sink_event(event)
+    }
+
     /// Makes each seek start at a record that the base class knows.
     ///
     /// Without this flag the base class estimates a byte position, and nothing in an IVF file
@@ -162,6 +170,7 @@ impl BaseParseImpl for SplotIvfParse {
             .map_err(|_| gst::FlowError::Error)?;
         drop(data);
         if let Some(output) = output.get_mut() {
+            output.set_offset(offset + IVF_FRAME_HEADER_SIZE as u64);
             output.set_pts(timestamp(&header, u64::from_le_bytes(pts)));
             if is_discont {
                 output.set_flags(gst::BufferFlags::DISCONT);
@@ -240,6 +249,7 @@ impl SplotIvfParse {
                 ("The IVF file ends inside a record."),
                 ["{available} of {needed} bytes at byte {offset} are discarded"]
             );
+            parse.set_min_frame_size(1);
             let available = u32::try_from(available).map_err(|_| gst::FlowError::Error)?;
             return Ok((gst::FlowSuccess::Ok, available));
         }
