@@ -3,4 +3,4 @@
 
 # The tests do not use or change the GStreamer registry of the user.
 [env]
-GST_REGISTRY = { value = "target/gst-registry.bin", relative = true }
+GST_REGISTRY_1_0 = { value = "target/gst-registry.bin", relative = true, force = true }

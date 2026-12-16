@@ -10,7 +10,7 @@
 //! - `severity` (string): `error`, `warning` or `info`.
 //! - `spec-section` (string, optional): the section of the AV2 specification.
 //! - `byte-offset` (uint64, optional): the position in bytes from the first byte that the element
-//!   got after the start, the last flush or the last discontinuity.
+//!   got after the start or the last flush.
 //! - `bit-offset` (uint, optional): the bit in that byte, from 0 for the most significant one.
 //! - `message` (string): the description.
 //!
@@ -19,7 +19,9 @@
 //! - `acceptable` (boolean): the verdict for the `strict` property.
 //! - `errors`, `warnings`, `info` (uint64): the number of findings, with the omitted ones.
 //! - `omitted` (uint64): the number of findings above `max-diagnostics`.
-//! - `checked-obus`, `checked-bytes`, `malformed-units` (uint64): the checked part of the stream.
+//! - `checked-obus`, `malformed-units` (uint64): the number of checked OBUs and of units with a
+//!   damaged structure.
+//! - `checked-bytes` (uint64): the end position of the last checked OBU.
 
 use gst::glib;
 use gst::prelude::*;

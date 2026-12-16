@@ -17,7 +17,10 @@
 //!
 //! `burst` sends the units as fast as the path accepts them. `paced` sends each unit at its
 //! timestamp, and the latency is the time from the timestamp of a picture to its arrival. The
-//! checksums include the timestamps. The stream must have a constant frame rate.
+//! checksums include the timestamps. The file must have one unit for each picture and at least one
+//! picture in a second. Its time base is the duration of one picture, and the pictures have the
+//! times 0, 1, 2 and so on. Other times give `direct` and `aligned` different checksums. 10-bit
+//! monochrome video is not supported.
 //!
 //! `--encode N` encodes the first N pictures of an 8-bit 4:2:0 file with preset 10 instead:
 //!
@@ -119,6 +122,10 @@ fn main() -> Outcome<()> {
     }
     let header = reader.ivf_header().ok_or("the input is not an IVF file")?;
     let (denominator, numerator) = (header.timebase_numerator, header.timebase_denominator);
+    let last = units.iter().map(|(time, _)| *time).max();
+    if numerator < denominator || last.is_none_or(|last| last >= units.len() as u64) {
+        return Err("the time base is not the duration of one picture of at most a second".into());
+    }
 
     let properties = format!("threads={threads} frame-delay={frame_delay}");
     let threads = ThreadCount::from_count_or_auto(threads);
@@ -202,6 +209,10 @@ fn load_pictures(options: &mut Options, count: usize) -> Outcome<()> {
         let is_eight = matches!(picture.plane(PlaneId::Y), Some(PictureSamples::Eight(_)));
         if !is_eight || data.len() != width * height * 3 / 2 || width % 8 != 0 {
             return Err("--encode needs 8-bit 4:2:0 video with a width that 8 divides".into());
+        }
+        let first = options.pictures.first();
+        if first.is_some_and(|(_, first)| first.len() != data.len()) {
+            return Err("--encode needs pictures of one size".into());
         }
         if index == 0 {
             options.config = Config::new(width.try_into()?, height.try_into()?);
@@ -477,12 +488,15 @@ fn pipeline(
     });
     sink.set_callbacks(callbacks.build());
     let bus = pipeline.bus().ok_or("no bus")?;
+    let mut last = None;
     let inputs: Vec<(u64, Vec<gst::Buffer>)> = inputs
         .iter()
         .map(|(time, data)| {
+            // Only the first unit of a record has a timestamp, as in the output of `splotparse`.
+            let is_first = last.replace(time) != Some(time);
             let buffers = data.chunks(size).map(|part| {
                 let mut buffer = gst::Buffer::from_slice(part.to_vec());
-                if let Some(buffer) = buffer.get_mut() {
+                if is_first && let Some(buffer) = buffer.get_mut() {
                     // One picture period is one millisecond in the pipeline.
                     buffer.set_pts(gst::ClockTime::from_mseconds(*time));
                 }
@@ -540,8 +554,9 @@ fn show(sample: &gst::Sample, visit: &mut Visit) -> Option<()> {
     visit(&buffer.pts()?.mseconds().to_le_bytes());
     for plane in 0..frame.n_planes() {
         let stride = usize::try_from(*frame.plane_stride().get(plane as usize)?).ok()?;
+        // A packed format has no size for one sample.
         let bytes = usize::try_from(frame.comp_pstride(plane)).ok()?;
-        let bytes = bytes * frame.comp_width(plane) as usize;
+        let bytes = std::num::NonZeroUsize::new(bytes)?.get() * frame.comp_width(plane) as usize;
         let rows = frame.plane_data(plane).ok()?.chunks(stride);
         for row in rows.take(frame.comp_height(plane) as usize) {
             visit(row.get(..bytes)?);

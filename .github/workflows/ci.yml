@@ -126,4 +126,4 @@ jobs:
           ! grep 'not found' dependencies.txt
       - name: Check the installed plugin
         timeout-minutes: 15
-        run: scripts/check-installed.sh target/release
+        run: scripts/check-installed.sh target/release validator

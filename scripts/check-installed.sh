@@ -4,10 +4,11 @@
 #
 # Installs the plugin in an empty directory, loads it with an empty registry and runs the
 # pipelines of README.md. Windows needs the Bash of Git.
-# Usage: scripts/check-installed.sh <directory with the library>
+# Usage: scripts/check-installed.sh <directory with the library> [validator]
+# With `validator`, the library must have the validator. Without it, the script looks for it.
 set -euo pipefail
 
-directory="$(cd "${1:?usage: check-installed.sh <directory>}" && pwd)"
+directory="$(cd "${1:?usage: check-installed.sh <directory> [validator]}" && pwd)"
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -41,6 +42,7 @@ expect_size() {
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
 inspect splot "Name  *splot" "Version  *$version" "Filename.*$(basename "$work")"
+has_validator="${2:-$(grep -o -m 1 splotvalidate "$work/inspect.txt" || true)}"
 inspect splotparse "stream-format: annexb" "alignment: { (string)none, (string)tu }" \
     "alignment: tu" "parsed: true"
 inspect splotdec "stream-format: annexb" "alignment: tu"
@@ -60,7 +62,7 @@ limited gst-discoverer-1.0 -v "$work/test.av2" | tee "$work/discoverer.txt"
 grep -q "Width: 640" "$work/discoverer.txt"
 run filesrc location=tests/fixtures/syn-tip-422-optflow-10bit-132x100-q160.ivf ! \
     splotivfparse ! splotparse ! splotdec ! fakesink
-if grep -q splotvalidate <(limited gst-inspect-1.0 splot); then
+if [ -n "$has_validator" ]; then
     run filesrc location="$work/test.av2" ! splotparse ! \
         splotvalidate strict=true fail-on-error=true ! fakesink
     run "${source[@]}" ! splotenc preset=10 ! splotvalidate fail-on-error=true ! fakesink

@@ -101,7 +101,8 @@ pub fn launch(description: &str) -> gst::Pipeline {
 
 /// `filesrc` for a file of any path.
 pub fn filesrc(path: &std::path::Path) -> String {
-    let path = path.to_str().unwrap().replace('\\', "/");
+    let path = path.to_str().unwrap();
+    let path = path.replace('\\', r"\\").replace('"', r#"\""#);
     format!("filesrc location=\"{path}\"")
 }
 
