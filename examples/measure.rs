@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Compares `splotdec` with the Rust decoder that it uses.
+//! Compares `splotdec` and `splotenc` with the Rust decoder and encoder that they use.
 //!
 //! ```text
-//! measure <file.ivf> [--threads N] [--frame-delay N] [--rounds N] [--only PATH]
+//! measure <file.ivf> [--threads N] [--frame-delay N] [--rounds N] [--only PATH] [--encode N]
 //! ```
 //!
 //! Each round runs all paths one after the other:
@@ -18,6 +18,13 @@
 //! `burst` sends the units as fast as the path accepts them. `paced` sends each unit at its
 //! timestamp, and the latency is the time from the timestamp of a picture to its arrival. The
 //! checksums include the timestamps. The stream must have a constant frame rate.
+//!
+//! `--encode N` encodes the first N pictures of an 8-bit 4:2:0 file with preset 10 instead:
+//!
+//! - `encode-direct`: the Rust encoder.
+//! - `encode`: `appsrc ! splotenc`.
+//! - `loop-direct`: the Rust encoder and the Rust decoder with the copy.
+//! - `loop`: `appsrc ! splotenc ! splotdec`.
 
 use gst::glib;
 use gst::prelude::*;
@@ -26,37 +33,49 @@ use splot_decode::{
     DataProps, Decoder, DecoderSettings, FrameDelay, Picture, PictureSamples, SendStatus,
     ThreadCount,
 };
+use splot_encode::{ChromaSamplePosition, Config, Encoder, Preset, RateControlMode, SourceFrame};
 use splot_parser::UnitReader;
 use splot_recon::PlaneId;
 use std::error::Error;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-const PATHS: [&str; 5] = [
+const DECODE: &[&str] = &[
     "direct",
     "direct-copy",
     "aligned",
     "fragmented",
     "slow-sink",
 ];
+const ENCODE: &[&str] = &["encode-direct", "encode", "loop-direct", "loop"];
+const PLANES: [PlaneId; 3] = [PlaneId::Y, PlaneId::U, PlaneId::V];
 const FRAGMENT: usize = 4096;
+
+type Outcome<T> = Result<T, Box<dyn Error>>;
 
 struct Options {
     /// The units in coding order, each with its timestamp in picture periods.
     units: Vec<(u64, Vec<u8>)>,
+    /// The packed pictures that the encoder gets, with their timestamps.
+    pictures: Vec<(u64, Vec<u8>)>,
+    config: Config,
     period: Duration,
-    threads: usize,
-    frame_delay: usize,
+    decoder: DecoderSettings,
+    /// `decoder` as the properties of `splotdec`.
+    properties: String,
+    /// Whether `splotdec` waits for the picture of each unit.
+    waits: bool,
 }
 
-/// Gets the timestamp and the visible rows of each picture. A timed run has none.
+/// Gets the timestamp and the visible rows of each picture, or the bytes of each encoded unit. A
+/// timed run has none.
 type Visit = Box<dyn FnMut(&[u8]) + Send>;
 
 struct Run {
     start: Instant,
     sent: usize,
     shown: Vec<Instant>,
-    /// The largest number of units without a picture.
+    /// The largest number of inputs without an output.
     held: usize,
 }
 
@@ -76,10 +95,10 @@ impl Run {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Outcome<()> {
     let mut arguments = std::env::args().skip(1);
-    let path = arguments.next().ok_or("give the path of an IVF file")?;
-    let (mut threads, mut frame_delay, mut rounds) = (0, 0, 5);
+    let file = arguments.next().ok_or("give the path of an IVF file")?;
+    let (mut threads, mut frame_delay, mut rounds, mut encode) = (0, 0, 5, 0);
     let mut only = None;
     while let Some(name) = arguments.next() {
         let value = arguments.next().ok_or(format!("{name} needs a value"))?;
@@ -87,30 +106,38 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--threads" => threads = value.parse()?,
             "--frame-delay" => frame_delay = value.parse()?,
             "--rounds" => rounds = value.parse()?,
+            "--encode" => encode = value.parse()?,
             "--only" => only = Some(value),
             _ => return Err(format!("unknown option {name}").into()),
         }
     }
-    let mut reader = UnitReader::new(std::fs::File::open(&path)?);
+    let mut reader = UnitReader::new(std::fs::File::open(&file)?);
     let mut units = Vec::new();
     while let Some(unit) = reader.next_unit()? {
         let record = unit.record.ok_or("the input is not an IVF file")?;
         units.push((record.pts, unit.bytes.to_vec()));
     }
     let header = reader.ivf_header().ok_or("the input is not an IVF file")?;
-    let options = Options {
+    let (denominator, numerator) = (header.timebase_numerator, header.timebase_denominator);
+
+    let properties = format!("threads={threads} frame-delay={frame_delay}");
+    let threads = ThreadCount::from_count_or_auto(threads);
+    let delay = FrameDelay::from_count_or_auto(frame_delay);
+    let mut options = Options {
         units,
-        period: Duration::from_secs(1) * header.timebase_numerator
-            / header.timebase_denominator.max(1),
-        threads,
-        frame_delay,
+        pictures: Vec::new(),
+        config: Config::new(0, 0),
+        period: Duration::from_secs(1) * denominator / numerator.max(1),
+        decoder: DecoderSettings::default()
+            .with_threads(threads)
+            .with_frame_delay(delay),
+        properties,
+        waits: delay.resolve(threads.resolve()).get() == 1,
     };
     gst::init()?;
     gstsplot::plugin_register_static()?;
-
     println!(
-        "{path}: {} units, {} bytes, {:.2} ms for each picture, threads {threads}, \
-         frame delay {frame_delay}, {}",
+        "{file}: {} units, {} bytes, {:.2} ms for each picture, {}, {}",
         options.units.len(),
         options
             .units
@@ -118,16 +145,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(|(_, unit)| unit.len())
             .sum::<usize>(),
         options.period.as_secs_f64() * 1e3,
+        options.properties,
         gst::version_string(),
     );
-    let paths: Vec<_> = PATHS
-        .into_iter()
-        .filter(|path| only.as_deref().is_none_or(|only| only == *path))
-        .collect();
-    for path in &paths {
-        println!("sha256 {path:<12} {}", hash(&options, path)?);
+    if encode > 0 {
+        load_pictures(&mut options, encode)?;
+        options.config.frame_rate = (numerator, denominator);
+        let delay = Encoder::new(options.config.clone())?.packet_delay();
+        println!(
+            "{} pictures for the encoder, {delay:?}",
+            options.pictures.len()
+        );
     }
-    for (mode, is_paced) in [("burst", false), ("paced", true)] {
+
+    let mut paths = if encode > 0 { ENCODE } else { DECODE }.to_vec();
+    paths.retain(|path| only.as_deref().is_none_or(|only| only == *path));
+    for path in &paths {
+        println!("sha256 {path:<13} {}", hash(&options, path)?);
+    }
+    // The encoder takes the pictures as fast as it can, also when it is slower than the stream.
+    let modes = [("burst", false), ("paced", true)];
+    for (mode, is_paced) in modes.into_iter().take(if encode > 0 { 1 } else { 2 }) {
         let mut runs: Vec<Vec<Run>> = paths.iter().map(|_| Vec::new()).collect();
         for _ in 0..rounds {
             for (path, runs) in paths.iter().zip(&mut runs) {
@@ -137,6 +175,48 @@ fn main() -> Result<(), Box<dyn Error>> {
         for (path, runs) in paths.iter().zip(&runs) {
             report(mode, path, runs, is_paced.then_some(options.period));
         }
+    }
+    Ok(())
+}
+
+/// Decodes the first `count` pictures for the encoder.
+fn load_pictures(options: &mut Options, count: usize) -> Outcome<()> {
+    let mut decoder = Decoder::new(DecoderSettings::default())?;
+    let mut pictures = Vec::new();
+    for (_, unit) in &options.units {
+        while decoder.send_data(unit, DataProps::default())? == SendStatus::Full {
+            pictures.extend(decoder.wait_picture()?);
+        }
+        if pictures.len() >= count {
+            break;
+        }
+    }
+    decoder.drain();
+    while let Some(picture) = decoder.get_picture()? {
+        pictures.push(picture);
+    }
+    for (index, picture) in (0..).zip(pictures.iter().take(count)) {
+        let (width, height) = (picture.width(), picture.height());
+        let mut data = Vec::new();
+        copy(picture, &mut data);
+        let is_eight = matches!(picture.plane(PlaneId::Y), Some(PictureSamples::Eight(_)));
+        if !is_eight || data.len() != width * height * 3 / 2 || width % 8 != 0 {
+            return Err("--encode needs 8-bit 4:2:0 video with a width that 8 divides".into());
+        }
+        if index == 0 {
+            options.config = Config::new(width.try_into()?, height.try_into()?);
+            // The defaults of `splotenc` and the colors of the caps in `pipeline`.
+            let content = &mut options.config.content;
+            content.color_primaries = 1;
+            content.transfer_characteristics = 1;
+            content.matrix_coefficients = 1;
+            content.chroma_sample_position = Some(ChromaSamplePosition::Left);
+            content.sample_aspect_ratio = Some((1, 1));
+            content.timing_info = true;
+            options.config.rate_control = RateControlMode::Crf { crf: 20 };
+            options.config.preset = Preset::new(10)?;
+        }
+        options.pictures.push((index, data));
     }
     Ok(())
 }
@@ -162,7 +242,7 @@ fn report(mode: &str, path: &str, runs: &[Run], period: Option<Duration>) {
         values.get(index).copied().unwrap_or(f64::NAN)
     };
     print!(
-        "{mode} {path:<12} pictures/s {:8.2} ({:.2}..{:.2})  first {:7.2} ms  units held {:3}",
+        "{mode} {path:<13} pictures/s {:8.2} ({:.2}..{:.2})  first {:7.2} ms  held {:3}",
         at(&mut rates, 50),
         at(&mut rates, 0),
         at(&mut rates, 100),
@@ -176,8 +256,8 @@ fn report(mode: &str, path: &str, runs: &[Run], period: Option<Duration>) {
     println!();
 }
 
-/// The checksum of the timestamps and the visible samples of all pictures.
-fn hash(options: &Options, path: &str) -> Result<String, Box<dyn Error>> {
+/// The checksum of all outputs.
+fn hash(options: &Options, path: &str) -> Outcome<String> {
     let sum = glib::Checksum::new(glib::ChecksumType::Sha256).ok_or("no SHA-256")?;
     let sum = Arc::new(Mutex::new(sum));
     let target = Arc::clone(&sum);
@@ -192,15 +272,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn run(
-    options: &Options,
-    path: &str,
-    is_paced: bool,
-    visit: Option<Visit>,
-) -> Result<Run, Box<dyn Error>> {
+fn run(options: &Options, path: &str, is_paced: bool, visit: Option<Visit>) -> Outcome<Run> {
     match path {
-        "direct" => direct(options, is_paced, false, visit),
-        "direct-copy" => direct(options, is_paced, true, visit),
+        "direct" => decode(options, is_paced, Direct::new(options, false, visit)?),
+        "direct-copy" => decode(options, is_paced, Direct::new(options, true, visit)?),
+        "encode-direct" => encode(options, false, Direct::new(options, false, visit)?),
+        "loop-direct" => encode(options, true, Direct::new(options, true, visit)?),
         _ => pipeline(options, path, is_paced, visit),
     }
 }
@@ -213,81 +290,127 @@ fn wait(options: &Options, is_paced: bool, start: Instant, time: u64) {
     }
 }
 
-/// Uses the decoder in the same way as `splotdec`.
-fn direct(
-    options: &Options,
-    is_paced: bool,
-    is_copied: bool,
-    mut visit: Option<Visit>,
-) -> Result<Run, Box<dyn Error>> {
-    let mut run = Run::new();
-    let threads = ThreadCount::from_count_or_auto(options.threads);
-    let frame_delay = FrameDelay::from_count_or_auto(options.frame_delay);
-    let settings = DecoderSettings::default()
-        .with_threads(threads)
-        .with_frame_delay(frame_delay);
-    let waits = frame_delay.resolve(threads.resolve()).get() == 1;
-    let mut decoder = Decoder::new(settings)?;
-    let mut target = Vec::new();
-    let mut show = |run: &mut Run, picture: &Picture| {
-        if is_copied {
-            copy(picture, &mut target);
-        }
-        if let Some(visit) = &mut visit {
-            visit(&(run.shown.len() as u64).to_le_bytes());
-            if let Some(frame) = picture.decoded_frame() {
-                frame.for_each_visible_byte_chunk(visit);
-            }
-        }
-        run.show();
-    };
-    for (time, unit) in &options.units {
-        wait(options, is_paced, run.start, *time);
-        run.sent += 1;
+/// The Rust decoder, used in the same way as in `splotdec`.
+struct Direct {
+    decoder: Decoder,
+    waits: bool,
+    /// The copy of the last picture. It keeps its memory like a buffer of a pool.
+    target: Option<Vec<u8>>,
+    visit: Option<Visit>,
+    run: Run,
+}
+
+impl Direct {
+    fn new(options: &Options, is_copied: bool, visit: Option<Visit>) -> Outcome<Self> {
+        Ok(Self {
+            decoder: Decoder::new(options.decoder)?,
+            waits: options.waits,
+            target: is_copied.then(Vec::new),
+            visit,
+            run: Run::new(),
+        })
+    }
+
+    fn send(&mut self, unit: &[u8]) -> Outcome<()> {
         let mut is_sent = false;
         loop {
             if !is_sent {
-                is_sent = decoder.send_data(unit, DataProps::default())? == SendStatus::Accepted;
+                let status = self.decoder.send_data(unit, DataProps::default())?;
+                is_sent = status == SendStatus::Accepted;
             }
-            let picture = if is_sent && waits {
-                decoder.wait_picture()?
+            let picture = if is_sent && self.waits {
+                self.decoder.wait_picture()?
             } else {
-                decoder.get_picture()?
+                self.decoder.get_picture()?
             };
             match picture {
-                Some(picture) => show(&mut run, &picture),
-                None if is_sent => break,
+                Some(picture) => self.show(&picture),
+                None if is_sent => return Ok(()),
                 None => {}
             }
         }
     }
-    decoder.drain();
-    while let Some(picture) = decoder.get_picture()? {
-        show(&mut run, &picture);
+
+    fn finish(mut self) -> Outcome<Run> {
+        self.decoder.drain();
+        while let Some(picture) = self.decoder.get_picture()? {
+            self.show(&picture);
+        }
+        Ok(self.run)
     }
-    Ok(run)
+
+    fn show(&mut self, picture: &Picture) {
+        if let Some(target) = &mut self.target {
+            copy(picture, target);
+        }
+        if let Some(visit) = &mut self.visit {
+            visit(&(self.run.shown.len() as u64).to_le_bytes());
+            if let Some(frame) = picture.decoded_frame() {
+                frame.for_each_visible_byte_chunk(visit);
+            }
+        }
+        self.run.show();
+    }
 }
 
-/// Copies the visible samples into `target`, which keeps its memory like a buffer of a pool.
+fn decode(options: &Options, is_paced: bool, mut direct: Direct) -> Outcome<Run> {
+    for (time, unit) in &options.units {
+        wait(options, is_paced, direct.run.start, *time);
+        direct.run.sent += 1;
+        direct.send(unit)?;
+    }
+    direct.finish()
+}
+
+fn encode(options: &Options, is_decoded: bool, mut direct: Direct) -> Outcome<Run> {
+    let config = &options.config;
+    let mut encoder = Encoder::new(config.clone())?;
+    let receive = |encoder: &mut Encoder, direct: &mut Direct| -> Outcome<()> {
+        while let Some(packet) = encoder.receive_packet()? {
+            if is_decoded {
+                direct.send(&packet.data)?;
+                continue;
+            }
+            if let Some(visit) = &mut direct.visit {
+                visit(&packet.data);
+            }
+            direct.run.show();
+        }
+        Ok(())
+    };
+    let size = config.width as usize * config.height as usize;
+    for (time, picture) in &options.pictures {
+        direct.run.sent += 1;
+        // `splotenc` makes the same conversion.
+        let (luma, chroma) = picture.split_at(size);
+        let (u, v) = chroma.split_at(size / 4);
+        let planes = [luma, u, v].map(|plane| plane.iter().copied().map(u16::from).collect());
+        encoder.send_frame(SourceFrame::new(config, *time, planes)?)?;
+        receive(&mut encoder, &mut direct)?;
+    }
+    encoder.flush()?;
+    receive(&mut encoder, &mut direct)?;
+    direct.finish()
+}
+
+/// Copies the visible samples into `target`.
 fn copy(picture: &Picture, target: &mut Vec<u8>) {
-    target.resize(picture.width() * picture.height() * 6, 0);
-    let mut rest = target.as_mut_slice();
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+    target.clear();
+    for plane in PLANES {
         match picture.plane(plane) {
             Some(PictureSamples::Eight(samples)) => {
                 for row in samples.visible_rows() {
-                    let (head, tail) = rest.split_at_mut(row.len());
-                    head.copy_from_slice(row);
-                    rest = tail;
+                    target.extend_from_slice(row);
                 }
             }
             Some(PictureSamples::Ten(samples)) => {
                 for row in samples.visible_rows() {
-                    let (head, tail) = rest.split_at_mut(row.len() * 2);
-                    for (bytes, sample) in head.as_chunks_mut().0.iter_mut().zip(row) {
+                    let start = target.len();
+                    target.resize(start + row.len() * 2, 0);
+                    let bytes = target.get_mut(start..).unwrap_or_default();
+                    for (bytes, sample) in bytes.as_chunks_mut().0.iter_mut().zip(row) {
                         *bytes = sample.to_le_bytes();
                     }
-                    rest = tail;
                 }
             }
             None => {}
@@ -300,25 +423,42 @@ fn pipeline(
     path: &str,
     is_paced: bool,
     mut visit: Option<Visit>,
-) -> Result<Run, Box<dyn Error>> {
-    let (alignment, parser) = match path {
-        "fragmented" => ("none", "splotparse !"),
-        _ => ("tu", ""),
-    };
+) -> Outcome<Run> {
     let delay = match path {
         "slow-sink" => options.period * 2,
         _ => Duration::ZERO,
     };
-    // One picture period is one millisecond in the pipeline.
+    let decoder = format!("splotdec {}", options.properties);
+    let units = "video/x-av2,stream-format=annexb,framerate=1000/1,alignment";
+    let (width, height) = (options.config.width, options.config.height);
+    let (numerator, denominator) = options.config.frame_rate;
+    let pictures = format!(
+        "video/x-raw,format=I420,width={width},height={height},colorimetry=bt709,chroma-site=mpeg2,\
+         framerate={numerator}/{denominator} ! splotenc preset=10"
+    );
+    let (elements, inputs, size) = match path {
+        "encode" => (pictures, &options.pictures, usize::MAX),
+        "loop" => (
+            format!("{pictures} ! {decoder}"),
+            &options.pictures,
+            usize::MAX,
+        ),
+        "fragmented" => {
+            let elements = format!("{units}=none ! splotparse ! {decoder}");
+            (elements, &options.units, FRAGMENT)
+        }
+        _ => (
+            format!("{units}=tu ! {decoder}"),
+            &options.units,
+            usize::MAX,
+        ),
+    };
     let pipeline = gst::parse::launch(&format!(
-        "appsrc name=src format=time block=true max-buffers=2 max-bytes=0 \
-         caps=video/x-av2,stream-format=annexb,alignment={alignment},framerate=1000/1 ! {parser} \
-         splotdec threads={} frame-delay={} ! appsink name=sink sync=false",
-        options.threads, options.frame_delay,
+        "appsrc name=src format=time block=true max-buffers=2 max-bytes=0 caps={elements} \
+         ! appsink name=sink sync=false",
     ))?;
-    let pipeline = pipeline
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "no pipeline")?;
+    let pipeline = pipeline.downcast::<gst::Pipeline>();
+    let pipeline = pipeline.map_err(|_| "no pipeline")?;
     let source = pipeline.by_name("src").and_downcast::<gst_app::AppSrc>();
     let source = source.ok_or("no source")?;
     let sink = pipeline.by_name("sink").and_downcast::<gst_app::AppSink>();
@@ -337,23 +477,18 @@ fn pipeline(
     });
     sink.set_callbacks(callbacks.build());
     let bus = pipeline.bus().ok_or("no bus")?;
-    let inputs: Vec<Vec<gst::Buffer>> = options
-        .units
+    let inputs: Vec<(u64, Vec<gst::Buffer>)> = inputs
         .iter()
-        .map(|(time, unit)| {
-            let size = if parser.is_empty() {
-                unit.len()
-            } else {
-                FRAGMENT
-            };
-            let buffers = unit.chunks(size).map(|part| {
+        .map(|(time, data)| {
+            let buffers = data.chunks(size).map(|part| {
                 let mut buffer = gst::Buffer::from_slice(part.to_vec());
                 if let Some(buffer) = buffer.get_mut() {
+                    // One picture period is one millisecond in the pipeline.
                     buffer.set_pts(gst::ClockTime::from_mseconds(*time));
                 }
                 buffer
             });
-            buffers.collect()
+            (*time, buffers.collect())
         })
         .collect();
 
@@ -362,8 +497,8 @@ fn pipeline(
     lock(&run).start = start;
     let end = std::thread::scope(|scope| {
         scope.spawn(|| {
-            for ((time, _), buffers) in options.units.iter().zip(inputs) {
-                wait(options, is_paced, start, *time);
+            for (time, buffers) in inputs {
+                wait(options, is_paced, start, time);
                 lock(&run).sent += 1;
                 for buffer in buffers {
                     // The bus has the reason when the pipeline takes no more input.
@@ -394,9 +529,12 @@ fn pipeline(
     Ok(run.into_inner().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Gives the timestamp and the visible rows of `sample` to `visit`.
 fn show(sample: &gst::Sample, visit: &mut Visit) -> Option<()> {
     let buffer = sample.buffer()?;
+    if sample.caps()?.structure(0)?.name() == "video/x-av2" {
+        visit(&buffer.map_readable().ok()?);
+        return Some(());
+    }
     let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
     let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
     visit(&buffer.pts()?.mseconds().to_le_bytes());

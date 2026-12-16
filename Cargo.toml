@@ -55,7 +55,7 @@ gst-plugin-version-helper = "0.8"
 
 [[example]]
 name = "measure"
-required-features = ["parser", "decoder"]
+required-features = ["parser", "decoder", "encoder"]
 
 [lints.rust]
 unsafe_code = "deny"
