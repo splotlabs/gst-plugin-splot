@@ -47,10 +47,15 @@ gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_20"
 splot-decode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
 splot-encode = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
 splot-parser = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
+splot-recon = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
 splot-validate = { git = "https://github.com/splotlabs/splot", rev = "87569f3ae" }
 
 [build-dependencies]
 gst-plugin-version-helper = "0.8"
+
+[[example]]
+name = "measure"
+required-features = ["parser", "decoder"]
 
 [lints.rust]
 unsafe_code = "deny"

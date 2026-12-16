@@ -179,6 +179,32 @@ fn files_play_as_in_the_rust_decoder() {
 }
 
 #[test]
+fn hidden_pictures_of_a_file_get_regular_timestamps() {
+    // A record has the timestamp of its first shown picture, also for the hidden pictures in it.
+    for name in [
+        "syn-masked-mono-128x96-q150.ivf",
+        "syn-scaled-random-420-10bit-200x150-q200.ivf",
+        "syn-tip-422-optflow-10bit-132x100-q160.ivf",
+        "syn-warp-wedge-444-10bit-160x120-q180.ivf",
+    ] {
+        for frame_delay in [1, 4] {
+            let file = filesrc(&path(name));
+            let decoder = format!("splotdec frame-delay={frame_delay}");
+            let output = collect(&format!("{file} ! splotivfparse ! splotparse ! {decoder}"));
+            for (index, sample) in (0..).zip(&output) {
+                let pts = sample.buffer().unwrap().pts().unwrap();
+                let expected = gst::ClockTime::SECOND * index / 30;
+                let difference = pts.absdiff(expected);
+                assert!(
+                    difference < gst::ClockTime::MSECOND,
+                    "{name}, picture {index}: {pts}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn automatic_playback_uses_each_element_once() {
     let raw = ["splotparse", "splotdec"];
     let ivf = ["splotivfparse", "splotparse", "splotdec"];

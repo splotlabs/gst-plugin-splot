@@ -47,12 +47,20 @@ impl Default for Settings {
     }
 }
 
+struct Shown {
+    layer: (ExtendedLayerId, EmbeddedLayerId),
+    unit: u32,
+    time: gst::ClockTime,
+}
+
 struct State {
     decoder: Decoder,
     /// The number of temporal units that the decoder works on at the same time.
     frame_delay: u32,
     /// The latest unit and its timestamp.
     newest: Option<(u32, Option<gst::ClockTime>)>,
+    /// The latest picture of each layer.
+    shown: Vec<Shown>,
     input: VideoCodecState<'static, Readable>,
     /// The format of the previous picture.
     output: Option<Output>,
@@ -244,6 +252,7 @@ impl VideoDecoderImpl for SplotDec {
             decoder,
             frame_delay: u32::try_from(frame_delay).unwrap_or(u32::MAX),
             newest: None,
+            shown: Vec::new(),
             input: input.clone(),
             output: None,
             latency: gst::ClockTime::ZERO,
@@ -332,6 +341,36 @@ impl State {
         }
     }
 
+    /// The presentation time of `picture`, which is the next one of its layer in display order.
+    ///
+    /// A container can store hidden pictures together with the picture before them. Their units
+    /// then have the time of that earlier picture or no time.
+    fn time(
+        &mut self,
+        picture: &Picture,
+        duration: Option<gst::ClockTime>,
+    ) -> Option<gst::ClockTime> {
+        let pts = from_props(picture.props().pts);
+        let layer = (picture.extended_layer_id(), picture.embedded_layer_id());
+        let unit = unit_number(picture);
+        let Some(last) = self.shown.iter_mut().find(|shown| shown.layer == layer) else {
+            let time = pts?;
+            self.shown.push(Shown { layer, unit, time });
+            return Some(time);
+        };
+        if last.unit != unit {
+            let period = duration.unwrap_or_default();
+            // Half a period is more than the rounding errors of the timestamps.
+            last.time = match pts {
+                Some(pts) if pts > last.time.saturating_add(period / 2) => pts,
+                None if duration.is_none() => return None,
+                _ => last.time.saturating_add(period),
+            };
+            last.unit = unit;
+        }
+        Some(last.time)
+    }
+
     /// The format of `picture`. The stream has priority over the caps from upstream.
     fn describe(&self, picture: &Picture) -> Output {
         let content = picture.content_interpretation();
@@ -405,6 +444,7 @@ impl SplotDec {
         if let Some(state) = self.state().as_mut() {
             state.decoder.flush();
             state.newest = None;
+            state.shown.clear();
         }
     }
 
@@ -499,9 +539,17 @@ impl SplotDec {
     fn show(&self, picture: &Picture) -> Result<gst::FlowSuccess, gst::FlowError> {
         let obj = self.obj();
         let info = self.negotiate(picture)?;
-        self.update_latency(picture, &info);
+        let duration = duration(picture, &info);
+        let time = match self.state().as_mut() {
+            Some(state) => state.time(picture, duration),
+            None => return Err(gst::FlowError::Flushing),
+        };
+        if let Some(duration) = duration {
+            self.update_latency(picture, time, duration);
+        }
         let number = unit_number(picture);
         if let Some(mut frame) = obj.frame(number.cast_signed()) {
+            frame.set_pts(time);
             obj.allocate_output_frame(&mut frame, None)?;
             let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;
             copy(picture, buffer, &info)?;
@@ -514,7 +562,7 @@ impl SplotDec {
             .map_err(|_| gst::FlowError::Error)?;
         let output = buffer.make_mut();
         copy(picture, output, &info)?;
-        output.set_pts(from_props(picture.props().pts));
+        output.set_pts(time);
         output.set_duration(from_props(picture.props().duration));
         obj.src_pad().push(buffer)
     }
@@ -558,27 +606,22 @@ impl SplotDec {
     }
 
     /// A unit arrives at its timestamp plus the latency from upstream. The decoder adds the time
-    /// from the unit that shows `picture` to the unit that completes it.
-    fn update_latency(&self, picture: &Picture, info: &gst_video::VideoInfo) {
-        let fps = info.fps();
-        let duration = if let (Ok(rate @ 1..), Ok(scale)) =
-            (u64::try_from(fps.numer()), u64::try_from(fps.denom()))
-        {
-            gst::ClockTime::SECOND * scale / rate
-        } else if let Some(duration) = from_props(picture.props().duration) {
-            duration
-        } else {
-            return;
-        };
+    /// from `time`, at which `picture` is due, to the unit that completes it.
+    fn update_latency(
+        &self,
+        picture: &Picture,
+        time: Option<gst::ClockTime>,
+        duration: gst::ClockTime,
+    ) {
         let latency = {
             let mut state = self.state();
             let Some(state) = state.as_mut() else { return };
             let mut latency = duration.saturating_mul(u64::from(state.frame_delay - 1));
             if let Some((newest, Some(newest_pts))) = state.newest
-                && let Some(pts) = from_props(picture.props().pts)
+                && let Some(time) = time
             {
                 let units = newest.wrapping_sub(unit_number(picture));
-                let held = newest_pts.saturating_sub(pts);
+                let held = newest_pts.saturating_sub(time);
                 latency = latency.max(held.min(duration.saturating_mul(units.into())));
             }
             if latency <= state.latency {
@@ -589,6 +632,15 @@ impl SplotDec {
         };
         gst::info!(CAT, imp = self, "The latency is now {latency}");
         self.obj().set_latency(latency, latency);
+    }
+}
+
+/// The duration of `picture` from the frame rate or from its unit.
+fn duration(picture: &Picture, info: &gst_video::VideoInfo) -> Option<gst::ClockTime> {
+    let fps = info.fps();
+    match (u64::try_from(fps.numer()), u64::try_from(fps.denom())) {
+        (Ok(rate @ 1..), Ok(scale)) => Some(gst::ClockTime::SECOND * scale / rate),
+        _ => from_props(picture.props().duration),
     }
 }
 

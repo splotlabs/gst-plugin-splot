@@ -298,10 +298,9 @@ fn a_new_stream_ends_the_previous_one() {
 #[test]
 fn pipelines_report_the_totals() {
     common::init();
-    let location = common::path(NAME);
-    let location = location.to_str().unwrap();
+    let file = common::filesrc(&common::path(NAME));
     let descriptions = [
-        format!("filesrc location=\"{location}\" ! splotparse ! splotvalidate ! fakesink"),
+        format!("{file} ! splotparse ! splotvalidate ! fakesink"),
         "videotestsrc num-buffers=12 ! video/x-raw,format=I420,width=64,height=48 \
          ! splotenc preset=10 ! splotvalidate strict=true fail-on-error=true ! fakesink"
             .to_owned(),

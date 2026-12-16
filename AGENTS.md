@@ -20,8 +20,8 @@ code.
   branch dependency.
 - Keep each feature independent. A build with only `parser` must not contain codec code.
 - No `unsafe` code. Ask the owner before you add it, or before you add a dependency.
-- Do not block in a query or in an event that is not serialized. Do not hold a state lock while you push a buffer or post a
-  message.
+- Do not block in a query or in an event that is not serialized. Do not hold a state lock while
+  you push a buffer or post a message.
 - Support the minimum GStreamer version of the README.
 - Each source file starts with the two SPDX lines.
 - Use Conventional Commits. A pull request gets one squash commit.
