@@ -605,6 +605,71 @@ impl AsRef<[u8]> for Tracked {
 }
 
 #[test]
+fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
+    let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let expected = reference(&units);
+    let pipeline = launch(&format!(
+        "appsrc name=src format=time caps={UNITS} ! splotdec frame-delay=4 \
+         ! appsink name=sink sync=false enable-last-sample=false"
+    ));
+    let sink = appsink(&pipeline, "sink");
+    // The sink offers a pool of two pictures.
+    let pad = sink.static_pad("sink").unwrap();
+    pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+        let Some(gst::QueryViewMut::Allocation(query)) = info.query_mut().map(|q| q.view_mut())
+        else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let caps = query.get_owned().0.unwrap();
+        let size = u32::try_from(VideoInfo::from_caps(&caps).unwrap().size()).unwrap();
+        let pool = gst_video::VideoBufferPool::new();
+        let mut config = pool.config();
+        config.set_params(Some(&caps), size, 2, 2);
+        pool.set_config(config).unwrap();
+        query.add_allocation_pool(Some(&pool), size, 2, 2);
+        gst::PadProbeReturn::Handled
+    });
+    let source = pipeline.by_name("src").unwrap();
+    let source = source.downcast::<gst_app::AppSrc>().unwrap();
+    let start = || {
+        for unit in &units {
+            source.push_buffer(buffer(unit)).unwrap();
+        }
+        let held = [(); 2].map(|()| common::sample(&pipeline, &sink));
+        assert!(sink.try_pull_sample(FRAME * 8).is_none());
+        held
+    };
+    common::play(&pipeline);
+    let mut held = std::collections::VecDeque::from(start());
+    source.end_of_stream().unwrap();
+    for (_, picture) in &expected[2..] {
+        let oldest = held.pop_front();
+        std::thread::spawn(move || drop(oldest)).join().unwrap();
+        held.push_back(common::sample(&pipeline, &sink));
+        assert!(sample_shown(&held[1]) == *picture);
+    }
+    drop(held);
+    pipeline.set_state(gst::State::Null).unwrap();
+
+    for is_flush in [true, false] {
+        common::play(&pipeline);
+        let held = start();
+        if is_flush {
+            let pad = source.static_pad("src").unwrap();
+            pad.push_event(gst::event::FlushStart::new());
+            pad.push_event(gst::event::FlushStop::new(true));
+        } else {
+            pipeline.set_state(gst::State::Null).unwrap();
+        }
+        for (sample, (_, picture)) in held.iter().zip(&expected) {
+            assert!(sample_shown(sample) == *picture);
+        }
+        drop(held);
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+}
+
+#[test]
 fn damage_releases_the_input_when_a_picture_is_refused() {
     let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
     let mut harness = decoder(8);

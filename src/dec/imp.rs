@@ -92,6 +92,8 @@ struct Output {
 pub struct SplotDec {
     settings: Mutex<Settings>,
     state: Mutex<Option<State>>,
+    /// The base class waits without an end while other elements hold all buffers of this pool.
+    pool: Mutex<Option<gst::BufferPool>>,
 }
 
 #[glib::object_subclass]
@@ -213,11 +215,31 @@ impl ElementImpl for SplotDec {
         });
         &TEMPLATES
     }
+
+    fn change_state(
+        &self,
+        transition: gst::StateChange,
+    ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+        if transition == gst::StateChange::PausedToReady {
+            self.set_pool_flushing(true);
+        }
+        self.parent_change_state(transition)
+    }
 }
 
 impl VideoDecoderImpl for SplotDec {
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
         *self.state() = None;
+        *self.pool() = None;
+        Ok(())
+    }
+
+    fn decide_allocation(
+        &self,
+        query: &mut gst::query::Allocation,
+    ) -> Result<(), gst::LoggableError> {
+        self.parent_decide_allocation(query)?;
+        *self.pool() = query.allocation_pools().next().and_then(|pool| pool.0);
         Ok(())
     }
 
@@ -343,6 +365,11 @@ impl VideoDecoderImpl for SplotDec {
     }
 
     fn sink_event(&self, event: gst::Event) -> bool {
+        match event.type_() {
+            gst::EventType::FlushStart => self.set_pool_flushing(true),
+            gst::EventType::FlushStop => self.set_pool_flushing(false),
+            _ => {}
+        }
         if event.type_() == gst::EventType::Segment
             && let Some(state) = self.state().as_mut()
             && let Some((newest, pts)) = &mut state.newest
@@ -493,6 +520,16 @@ impl SplotDec {
 
     fn state(&self) -> MutexGuard<'_, Option<State>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pool(&self) -> MutexGuard<'_, Option<gst::BufferPool>> {
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_pool_flushing(&self, is_flushing: bool) {
+        if let Some(pool) = self.pool().as_ref() {
+            pool.set_flushing(is_flushing);
+        }
     }
 
     fn is_live(&self) -> bool {
