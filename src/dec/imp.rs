@@ -490,9 +490,9 @@ impl State {
             };
             last.duration = duration;
         }
-        // A layer that was not in the units before this one has an earlier time.
+        // A layer that was not in the units before this one has an earlier time or segment.
         let layers = self.shown.iter().filter(|shown| shown.unit == unit);
-        let time = layers.map(|shown| shown.time).max()?;
+        let (_, time) = layers.map(|shown| (shown.segment, shown.time)).max()?;
         for shown in self.shown.iter_mut().filter(|shown| shown.unit == unit) {
             shown.time = time;
         }
