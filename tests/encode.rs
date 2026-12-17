@@ -540,6 +540,14 @@ fn latency_is_the_delay_of_the_encoder() {
         }
         assert!(packets >= 20 - frames, "{properties}: {packets}");
     }
+
+    // The maximum of a variable rate gives the shortest duration of a picture.
+    let caps = raw_caps("I420", 64, 48).replace("25/1", "0/1,max-framerate=10/1");
+    let harness = encoder("", &caps);
+    let mut query = gst::query::Latency::new();
+    let pad = harness.element().unwrap().static_pad("src").unwrap();
+    assert!(pad.query(&mut query));
+    assert_eq!(query.result().1, gst::ClockTime::from_mseconds(700));
 }
 
 #[test]
@@ -577,9 +585,11 @@ fn a_stop_during_a_caps_change_keeps_the_old_caps() {
     let caps = raw_caps("I420", 64, 48);
     let event = |caps: &str| gst::event::Caps::new(&caps.parse().unwrap());
     let mut harness = encoder("", &caps);
-    let push = |harness: &mut Harness, range: std::ops::Range<u64>| {
+    let mut inputs = Vec::new();
+    let mut push = |harness: &mut Harness, range: std::ops::Range<u64>| {
         for index in range {
             let buffer = picture(&info(&caps), index, 0).0;
+            inputs.push(buffer.clone());
             harness.push(buffer).unwrap();
         }
     };
@@ -598,6 +608,8 @@ fn a_stop_during_a_caps_change_keeps_the_old_caps() {
     assert_eq!(decoded_sizes(&output), [(64, 48); 3]);
     let caps = pad.current_caps().unwrap();
     assert_eq!(caps.structure(0).unwrap().get("width"), Ok(64));
+    // The element keeps no picture that it does not encode.
+    assert!(inputs.iter_mut().all(|input| input.get_mut().is_some()));
 }
 
 #[test]

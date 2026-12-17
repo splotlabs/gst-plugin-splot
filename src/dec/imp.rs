@@ -228,7 +228,7 @@ impl VideoDecoderImpl for SplotDec {
         if self.state().is_some() {
             // The pictures in work have the properties of the previous caps.
             if let Err(error) = self.drain() {
-                gst::debug!(CAT, imp = self, "Cannot show the pictures in work: {error}");
+                gst::debug!(CAT, imp = self, "Cannot show all pictures in work: {error}");
             }
             if let Some(state) = self.state().as_mut() {
                 state.input = input.clone();
@@ -281,9 +281,10 @@ impl VideoDecoderImpl for SplotDec {
         let number = frame.system_frame_number();
         // Only the first unit of a container record has the timestamp of the record.
         let pts = frame.pts().or(frame.dts());
+        let has_pts = pts.is_some();
         let pts = pts.or_else(|| self.state().as_ref()?.newest?.1);
         let props = DataProps::default()
-            .with_user_data(number.into())
+            .with_user_data(u64::from(number) << 1 | u64::from(has_pts))
             .with_pts(to_props(pts))
             .with_duration(to_props(frame.duration()));
         let input = frame.input_buffer_owned().ok_or(gst::FlowError::Error)?;
@@ -314,9 +315,9 @@ impl VideoDecoderImpl for SplotDec {
     }
 
     /// Shows the pictures that need no more input. The references stay, because the next unit
-    /// can use them.
+    /// can use them. A refused picture is lost, but no picture stays for the next caps.
     fn drain(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
-        self.show_all(Decoder::wait_picture)
+        self.show_all(Decoder::wait_picture, true)
     }
 
     fn finish(&self) -> Result<gst::FlowSuccess, gst::FlowError> {
@@ -384,11 +385,9 @@ impl State {
     ///
     /// A container can store several units in one record with one timestamp. The first picture
     /// that the decoder shows from the record has this time, and the others follow later pictures.
-    /// `has_pts` is `false` for a unit that has only the timestamp of its record.
     fn time(
         &mut self,
         picture: &Picture,
-        has_pts: bool,
         duration: Option<gst::ClockTime>,
         segment: &gst::Segment,
     ) -> Option<gst::ClockTime> {
@@ -399,6 +398,7 @@ impl State {
         let pts = from_props(picture.props().pts).or_else(start)?;
         let layer = (picture.extended_layer_id(), picture.embedded_layer_id());
         let unit = unit_number(picture);
+        let has_pts = picture.provenance().display.user_data & 1 == 1;
         if self.segment_end.take_if(|end| unit > *end).is_some() {
             self.shown.clear();
         }
@@ -515,22 +515,26 @@ impl SplotDec {
         }
     }
 
-    /// Shows the pictures that `next` takes from the decoder.
+    /// Shows the pictures that `next` takes from the decoder, also after a refused one when
+    /// `skips_refused` is set.
     fn show_all(
         &self,
         next: impl Fn(&mut Decoder) -> Result<Option<Picture>, DecodeError>,
+        skips_refused: bool,
     ) -> Result<gst::FlowSuccess, gst::FlowError> {
-        loop {
+        let mut flow = Ok(gst::FlowSuccess::Ok);
+        while flow.is_ok() || skips_refused {
             let result = match self.state().as_mut() {
                 Some(state) => next(&mut state.decoder),
                 None => Ok(None),
             };
             match result {
-                Ok(Some(picture)) => self.show(&picture)?,
-                Ok(None) => return Ok(gst::FlowSuccess::Ok),
-                Err(error) => return self.recover(&error),
-            };
+                Ok(Some(picture)) => flow = flow.and(self.show(&picture)),
+                Ok(None) => break,
+                Err(error) => return flow.and(self.recover(&error)),
+            }
         }
+        flow
     }
 
     /// Shows all pictures and prepares the decoder for a new stream.
@@ -538,7 +542,7 @@ impl SplotDec {
         if let Some(state) = self.state().as_mut() {
             state.decoder.drain();
         }
-        let flow = self.show_all(Decoder::get_picture);
+        let flow = self.show_all(Decoder::get_picture, false);
         self.reset_decoder();
         self.release_frames(|_| true);
         flow
@@ -596,17 +600,19 @@ impl SplotDec {
     fn show(&self, picture: &Picture) -> Result<gst::FlowSuccess, gst::FlowError> {
         let obj = self.obj();
         let info = self.negotiate(picture)?;
-        let duration = caps::period(&info).or_else(|| from_props(picture.props().duration));
-        let frame = obj.frame(unit_number(picture).cast_signed());
-        let has_pts = frame
-            .as_ref()
-            .is_some_and(|frame| frame.pts().or(frame.dts()).is_some());
+        let (period, own) = (caps::period(&info), from_props(picture.props().duration));
+        let duration = if info.flags().contains(gst_video::VideoFlags::VARIABLE_FPS) {
+            // The caps have only the shortest duration.
+            own.or(period)
+        } else {
+            period.or(own)
+        };
         let time = match self.state().as_mut() {
-            Some(state) => state.time(picture, has_pts, duration, &obj.input_segment()),
+            Some(state) => state.time(picture, duration, &obj.input_segment()),
             None => return Err(gst::FlowError::Flushing),
         };
         self.update_latency(picture, time, duration.unwrap_or(caps::FALLBACK_PERIOD));
-        if let Some(mut frame) = frame {
+        if let Some(mut frame) = obj.frame(unit_number(picture).cast_signed()) {
             frame.set_pts(time);
             obj.allocate_output_frame(&mut frame, None)?;
             let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;
@@ -722,9 +728,10 @@ impl SplotDec {
     }
 }
 
-/// The base class number of the unit that shows `picture`.
+/// The base class number of the unit that shows `picture`. The lowest bit of the user data tells
+/// whether the unit has a timestamp of its own.
 fn unit_number(picture: &Picture) -> u32 {
-    u32::try_from(picture.provenance().display.user_data).unwrap_or(u32::MAX)
+    u32::try_from(picture.provenance().display.user_data >> 1).unwrap_or(u32::MAX)
 }
 
 /// The decoder has no value for an unknown time, so a negative one shows it.

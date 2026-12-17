@@ -173,6 +173,16 @@ fn known_timestamps_have_priority_over_the_frame_rate() {
     let repeated = [Some(0), Some(5), Some(5), Some(47)];
     assert_eq!(decode(&in_order, &repeated), [0, 5, 5, 47]);
 
+    // With a variable rate, the caps have the maximum.
+    let caps = format!("{UNITS},framerate=0/1,max-framerate=25/1");
+    let mut harness = harness("splotdec frame-delay=1", &caps);
+    harness.push(timed_buffer(&in_order[0], 0)).unwrap();
+    for unit in &in_order[1..] {
+        harness.push(buffer(unit)).unwrap();
+    }
+    let times: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
+    assert_eq!(times, [0, 1, 2, 3].map(|index| Some(FRAME * index)));
+
     // The decoder shows the pictures of this stream in another order than it gets them.
     let reordered = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
     let mut times = vec![None; reordered.len()];
@@ -223,6 +233,42 @@ fn the_latency_is_the_time_of_the_units_in_work() {
         harness.push_event(gst::event::Eos::new());
         assert!(harness.try_pull().is_some());
         assert_eq!(latency(&harness), FRAME * expected);
+    }
+
+    // With a variable rate, the units have the durations and the caps have the shortest one.
+    let caps = format!("{UNITS},framerate=0/1,max-framerate=60/1");
+    let mut harness = harness("splotdec threads=4 frame-delay=3", &caps);
+    let mut unit = timed_buffer(&units[0], 0);
+    unit.get_mut().unwrap().set_duration(FRAME * 2);
+    harness.push(unit).unwrap();
+    harness.push_event(gst::event::Eos::new());
+    assert!(harness.try_pull().is_some());
+    assert_eq!(latency(&harness), FRAME * 4);
+}
+
+#[test]
+fn a_full_queue_waits_for_the_oldest_unit() {
+    let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let expected = reference(&units);
+    // The largest number of units without a picture after each push.
+    let held = |frame_delay| {
+        let mut harness = decoder(frame_delay);
+        let (mut shown, mut held) = (0, 0);
+        for (index, unit) in (0..).zip(&units) {
+            harness.push(timed_buffer(unit, index)).unwrap();
+            shown += pull_all(&mut harness).len();
+            held = held.max(usize::try_from(index).unwrap() + 1 - shown);
+        }
+        harness.push_event(gst::event::Eos::new());
+        assert_eq!(shown + pull_all(&mut harness).len(), expected.len());
+        held
+    };
+    // Without a queue, only the display order delays a picture. Otherwise the decoder works on
+    // `frame_delay` units, and as many wait for it.
+    let reordered = held(1);
+    for frame_delay in [2, 4] {
+        let limit = reordered + 2 * frame_delay as usize;
+        assert!(held(frame_delay) <= limit, "frame delay {frame_delay}");
     }
 }
 
@@ -427,6 +473,14 @@ fn all_layers_have_the_time_of_their_unit() {
         let expected: Vec<_> = expected.map(|unit| Some(FRAME * unit)).collect();
         assert_eq!(times, expected);
     }
+
+    let mut harness = decoder(1);
+    for unit in &units {
+        harness.push(timed_buffer(unit, 3)).unwrap();
+    }
+    let output = pull_all(&mut harness);
+    assert_eq!(output.len(), pictures.len());
+    assert!(output.iter().all(|buffer| buffer.pts() == Some(FRAME * 3)));
 }
 
 #[test]
@@ -457,6 +511,27 @@ fn the_pictures_in_work_keep_the_properties_of_the_old_caps() {
     let properties = |rate| (gst::Fraction::new(rate, 1), gst::Fraction::new(rate, 24));
     let expected = [[properties(25); 4], [properties(50); 4]].concat();
     assert_eq!(rates.collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn refused_pictures_do_not_come_with_the_new_caps() {
+    let units = units("syn-frame-sef-families-64x64.ivf");
+    let mut harness = decoder(4);
+    for (index, unit) in (0..).zip(&units) {
+        harness.push(timed_buffer(unit, index)).unwrap();
+    }
+    pull_all(&mut harness);
+    let pad = harness.sinkpad().unwrap();
+    pad.set_active(false).unwrap();
+    let caps = format!("{UNITS},framerate=50/1").parse().unwrap();
+    harness.push_event(gst::event::Caps::new(&caps));
+    pad.set_active(true).unwrap();
+    for (index, unit) in (4..).zip(&units) {
+        harness.push(timed_buffer(unit, index)).unwrap();
+    }
+    harness.push_event(gst::event::Eos::new());
+    let times: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
+    assert_eq!(times, [4, 5, 6, 7].map(|index| Some(FRAME * index)));
 }
 
 #[test]

@@ -31,14 +31,12 @@ pub(crate) const RAW_FORMATS: [gst_video::VideoFormat; 10] = {
 pub(crate) const FALLBACK_PERIOD: gst::ClockTime =
     gst::ClockTime::from_nseconds(1_000_000_000 / 30);
 
-/// The duration of a picture when the frame rate is constant. With a variable rate, `fps` is the
-/// maximum.
+/// The duration of a picture, or the shortest one when the frame rate is variable.
 #[cfg(any(feature = "decoder", feature = "encoder"))]
 pub(crate) fn period(info: &gst_video::VideoInfo) -> Option<gst::ClockTime> {
     let rate = info.fps();
-    let is_variable = info.flags().contains(gst_video::VideoFlags::VARIABLE_FPS);
     match (u64::try_from(rate.numer()), u64::try_from(rate.denom())) {
-        (Ok(rate @ 1..), Ok(scale)) if !is_variable => Some(gst::ClockTime::SECOND * scale / rate),
+        (Ok(rate @ 1..), Ok(scale)) => Some(gst::ClockTime::SECOND * scale / rate),
         _ => None,
     }
 }

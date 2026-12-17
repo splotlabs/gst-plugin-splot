@@ -8,7 +8,7 @@ use gst::prelude::*;
 use gst_video::prelude::*;
 use gst_video::subclass::prelude::*;
 use gst_video::video_codec_state::Readable;
-use gst_video::{VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFormat};
+use gst_video::{VideoCodecFrame, VideoCodecFrameFlags, VideoCodecState, VideoFlags, VideoFormat};
 use splot_encode::rate_control::{MAX_BITRATE_KBPS, MAX_BUFFER_MS};
 use splot_encode::{
     BitDepth, CancelToken, ChromaSamplePosition, Config, ContentDescription, ContentLightLevel,
@@ -369,6 +369,7 @@ impl VideoEncoderImpl for SplotEnc {
         result.map_err(|error| self.post(&error))?;
         let flow = self.show_packets();
         self.close_encoder();
+        self.drop_pictures();
         flow
     }
 
@@ -444,7 +445,19 @@ impl SplotEnc {
             } else {
                 *self.state() = None;
             }
+            self.drop_pictures();
         })
+    }
+
+    /// Releases the pictures whose packets did not go out before the encoder closed.
+    fn drop_pictures(&self) {
+        let obj = self.obj();
+        for frame in obj.frames() {
+            // A frame without an output buffer is a dropped one.
+            if let Err(error) = obj.finish_frame(frame) {
+                gst::debug!(CAT, imp = self, "Dropped a picture: {error}");
+            }
+        }
     }
 
     /// Starts a new sequence after the packets of the previous one.
@@ -569,7 +582,8 @@ impl Settings {
             VideoFormat::Y42b | VideoFormat::I42210le => PixelFormat::Yuv422,
             _ => PixelFormat::Yuv444,
         };
-        let has_rate = caps::period(info).is_some();
+        // A variable rate has its maximum in `fps`.
+        let has_rate = info.fps().numer() > 0 && !info.flags().contains(VideoFlags::VARIABLE_FPS);
         if has_rate {
             config.frame_rate = (
                 info.fps().numer().unsigned_abs(),

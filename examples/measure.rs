@@ -210,10 +210,6 @@ fn load_pictures(options: &mut Options, count: usize) -> Outcome<()> {
         if !is_eight || data.len() != width * height * 3 / 2 || width % 8 != 0 {
             return Err("--encode needs 8-bit 4:2:0 video with a width that 8 divides".into());
         }
-        let first = options.pictures.first();
-        if first.is_some_and(|(_, first)| first.len() != data.len()) {
-            return Err("--encode needs pictures of one size".into());
-        }
         if index == 0 {
             options.config = Config::new(width.try_into()?, height.try_into()?);
             // The defaults of `splotenc` and the colors of the caps in `pipeline`.
@@ -226,6 +222,14 @@ fn load_pictures(options: &mut Options, count: usize) -> Outcome<()> {
             content.timing_info = true;
             options.config.rate_control = RateControlMode::Crf { crf: 20 };
             options.config.preset = Preset::new(10)?;
+        }
+        if (width, height)
+            != (
+                options.config.width as usize,
+                options.config.height as usize,
+            )
+        {
+            return Err("--encode needs pictures of one size".into());
         }
         options.pictures.push((index, data));
     }

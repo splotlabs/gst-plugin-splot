@@ -372,9 +372,11 @@ fn a_timed_source_gets_the_seek() {
 
 #[test]
 fn a_file_gives_the_same_units_again_after_a_seek_to_the_start() {
-    for name in FIXTURES.iter().filter(|name| name.ends_with(".obu")) {
+    let names = FIXTURES.iter().filter(|name| name.ends_with(".obu"));
+    // Without a queue, the parser pulls the data from the source.
+    for (name, queue) in names.flat_map(|name| [(name, "! queue"), (name, "")]) {
         let pipeline = launch(&format!(
-            "{} blocksize=100 ! queue ! splotparse ! appsink name=sink sync=false",
+            "{} blocksize=100 {queue} ! splotparse ! appsink name=sink sync=false",
             filesrc(&path(name))
         ));
         let sink = appsink(&pipeline, "sink");
