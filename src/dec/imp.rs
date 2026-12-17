@@ -92,8 +92,15 @@ struct Output {
 pub struct SplotDec {
     settings: Mutex<Settings>,
     state: Mutex<Option<State>>,
-    /// The base class waits without an end while other elements hold all buffers of this pool.
-    pool: Mutex<Option<gst::BufferPool>>,
+    output: Mutex<OutputPool>,
+}
+
+/// The base class waits without an end while other elements hold all buffers of the pool.
+#[derive(Default)]
+struct OutputPool {
+    pool: Option<gst::BufferPool>,
+    /// A flush or a stop ends this wait.
+    is_flushing: bool,
 }
 
 #[glib::object_subclass]
@@ -230,7 +237,7 @@ impl ElementImpl for SplotDec {
 impl VideoDecoderImpl for SplotDec {
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
         *self.state() = None;
-        *self.pool() = None;
+        *self.output() = OutputPool::default();
         Ok(())
     }
 
@@ -239,7 +246,19 @@ impl VideoDecoderImpl for SplotDec {
         query: &mut gst::query::Allocation,
     ) -> Result<(), gst::LoggableError> {
         self.parent_decide_allocation(query)?;
-        *self.pool() = query.allocation_pools().next().and_then(|pool| pool.0);
+        let pool = query.allocation_pools().next().and_then(|pool| pool.0);
+        let mut output = self.output();
+        let previous = std::mem::replace(&mut output.pool, pool);
+        if output.is_flushing {
+            // The flush started before this pool was known.
+            if let Some(pool) = previous {
+                pool.set_flushing(false);
+            }
+            if let Some(pool) = &output.pool {
+                pool.set_active(true)?;
+                pool.set_flushing(true);
+            }
+        }
         Ok(())
     }
 
@@ -329,7 +348,7 @@ impl VideoDecoderImpl for SplotDec {
                 Ok(None) if is_sent => break,
                 // The decoder has room for the unit now.
                 Ok(None) => {}
-                Err(error) => return self.recover(&error),
+                Err(error) => return flow.and(self.recover(&error)),
             }
         }
         let in_work = self.state().as_ref().map_or(0, |state| state.frame_delay);
@@ -410,6 +429,7 @@ impl State {
     }
 
     /// The presentation time of `picture`, which is the next one of its layer in display order.
+    /// All layers of a unit have the same time.
     ///
     /// A container can store several units in one record with one timestamp. The first picture
     /// that the decoder shows from the record has this time, and the others follow later pictures.
@@ -430,18 +450,19 @@ impl State {
         if self.segment_end.take_if(|end| unit > *end).is_some() {
             self.shown.clear();
         }
-        let Some(last) = self.shown.iter_mut().find(|shown| shown.layer == layer) else {
-            let time = pts;
+        let index = self.shown.iter().position(|shown| shown.layer == layer);
+        let index = index.unwrap_or_else(|| {
             self.shown.push(Shown {
                 layer,
                 unit,
                 has_pts,
                 pts,
-                time,
+                time: pts,
                 duration,
             });
-            return Some(time);
-        };
+            self.shown.len() - 1
+        });
+        let last = &mut self.shown[index];
         if last.unit != unit {
             last.unit = unit;
             let is_repeated = has_pts && last.has_pts && pts == last.pts;
@@ -455,7 +476,13 @@ impl State {
             };
             last.duration = duration;
         }
-        Some(last.time)
+        // A layer that was not in the units before this one has an earlier time.
+        let layers = self.shown.iter().filter(|shown| shown.unit == unit);
+        let time = layers.map(|shown| shown.time).max()?;
+        for shown in self.shown.iter_mut().filter(|shown| shown.unit == unit) {
+            shown.time = time;
+        }
+        Some(time)
     }
 
     /// The format of `picture`. The stream has priority over the caps from upstream.
@@ -522,12 +549,14 @@ impl SplotDec {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn pool(&self) -> MutexGuard<'_, Option<gst::BufferPool>> {
-        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    fn output(&self) -> MutexGuard<'_, OutputPool> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_pool_flushing(&self, is_flushing: bool) {
-        if let Some(pool) = self.pool().as_ref() {
+        let mut output = self.output();
+        output.is_flushing = is_flushing;
+        if let Some(pool) = &output.pool {
             pool.set_flushing(is_flushing);
         }
     }

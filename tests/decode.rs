@@ -23,6 +23,9 @@ use splot_decode::{
 };
 use splot_encode::{Config, Encoder, SourceFrame};
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 const FRAME: gst::ClockTime = gst::ClockTime::from_mseconds(40);
 
 /// The output of `splotdec`, with the caps of each buffer.
@@ -488,6 +491,56 @@ fn all_layers_have_the_time_of_their_unit() {
 }
 
 #[test]
+fn a_layer_that_returns_has_the_time_of_the_other_one() {
+    let complete = units("syn-msdo-two-streams-10bit.obu");
+    // The layer is in the second byte of the OBU header.
+    let without = |layer: u8, unit: &[u8]| {
+        let mut output = Vec::new();
+        let mut rest = unit;
+        while let [first, second, ..] = *rest {
+            let (prefix, length) = match first {
+                128.. => (2, usize::from(first & 127) | usize::from(second) << 7),
+                _ => (1, usize::from(first)),
+            };
+            let (obu, next) = rest.split_at(prefix + length);
+            if obu[prefix] >> 7 == 0 || obu[prefix + 1] & 31 != layer {
+                output.extend_from_slice(obu);
+            }
+            rest = next;
+        }
+        output
+    };
+    // The place of each unit of the stream in display order.
+    let places = [0, 3, 1, 2, 4];
+    // The decoder shows layer 2 first. Its first time after the gap is too early.
+    for (layer, wrong) in [(9, 0), (2, 1)] {
+        let mut units = complete.clone();
+        for unit in &mut units[1..] {
+            *unit = without(layer, unit);
+        }
+        units.extend(complete.clone());
+        let pictures = reference(&units);
+        assert_eq!(pictures.len(), 3 * complete.len() + 1);
+        let mut harness = decoder(1);
+        for unit in &units {
+            harness.push(buffer(unit)).unwrap();
+        }
+        let output = pull_all(&mut harness);
+        assert_eq!(output.len(), pictures.len());
+        let times = output.iter().map(|buffer| buffer.pts().unwrap());
+        let expected = pictures.iter().map(|(unit, _)| {
+            let (start, unit) = (unit / 5 * 5, usize::try_from(unit % 5).unwrap());
+            FRAME * (start + places[unit])
+        });
+        let times = times.zip(expected);
+        assert_eq!(
+            times.filter(|(time, expected)| time != expected).count(),
+            wrong
+        );
+    }
+}
+
+#[test]
 fn the_pictures_in_work_keep_the_properties_of_the_old_caps() {
     let units = units("syn-frame-sef-families-64x64.ivf");
     let pipeline = launch(
@@ -609,32 +662,48 @@ fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
     let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
     let expected = reference(&units);
     let pipeline = launch(&format!(
-        "appsrc name=src format=time caps={UNITS} ! splotdec frame-delay=4 \
+        "appsrc name=src format=time caps={UNITS} ! splotdec name=decoder frame-delay=4 \
          ! appsink name=sink sync=false enable-last-sample=false"
     ));
     let sink = appsink(&pipeline, "sink");
-    // The sink offers a pool of two pictures.
+    let input = pipeline.by_name("decoder").unwrap();
+    let input = input.static_pad("sink").unwrap().downgrade();
+    let is_interrupted = std::sync::Arc::new(AtomicBool::new(false));
+    let interrupts = is_interrupted.clone();
+    // The sink always offers the same pool of two pictures.
+    let pool = OnceLock::new();
     let pad = sink.static_pad("sink").unwrap();
-    pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+    pad.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
         let Some(gst::QueryViewMut::Allocation(query)) = info.query_mut().map(|q| q.view_mut())
         else {
             return gst::PadProbeReturn::Ok;
         };
         let caps = query.get_owned().0.unwrap();
         let size = u32::try_from(VideoInfo::from_caps(&caps).unwrap().size()).unwrap();
-        let pool = gst_video::VideoBufferPool::new();
-        let mut config = pool.config();
-        config.set_params(Some(&caps), size, 2, 2);
-        pool.set_config(config).unwrap();
-        query.add_allocation_pool(Some(&pool), size, 2, 2);
+        let pool = pool.get_or_init(|| {
+            let pool = gst_video::VideoBufferPool::new();
+            let mut config = pool.config();
+            config.set_params(Some(&caps), size, 2, 2);
+            pool.set_config(config).unwrap();
+            pool
+        });
+        query.add_allocation_pool(Some(pool), size, 2, 2);
+        if interrupts.load(Ordering::SeqCst) {
+            let input = input.upgrade().unwrap();
+            input.send_event(gst::event::FlushStart::new());
+            interrupts.store(false, Ordering::SeqCst);
+        }
         gst::PadProbeReturn::Handled
     });
     let source = pipeline.by_name("src").unwrap();
     let source = source.downcast::<gst_app::AppSrc>().unwrap();
-    let start = || {
+    let send = || {
         for unit in &units {
             source.push_buffer(buffer(unit)).unwrap();
         }
+    };
+    let start = || {
+        send();
         let held = [(); 2].map(|()| common::sample(&pipeline, &sink));
         assert!(sink.try_pull_sample(FRAME * 8).is_none());
         held
@@ -664,8 +733,19 @@ fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
         for (sample, (_, picture)) in held.iter().zip(&expected) {
             assert!(sample_shown(sample) == *picture);
         }
-        drop(held);
         pipeline.set_state(gst::State::Null).unwrap();
+        if !is_flush {
+            // A flush starts while the decoder gets a pool without a free picture.
+            is_interrupted.store(true, Ordering::SeqCst);
+            common::play(&pipeline);
+            send();
+            while is_interrupted.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let pad = source.static_pad("src").unwrap();
+            pad.push_event(gst::event::FlushStop::new(true));
+            pipeline.set_state(gst::State::Null).unwrap();
+        }
     }
 }
 
@@ -687,6 +767,20 @@ fn damage_releases_the_input_when_a_picture_is_refused() {
     }
     for input in &inputs {
         assert_eq!(std::sync::Arc::strong_count(input), 1);
+    }
+
+    // The picture of the first layer is complete before the damage in the second one.
+    let mut unit = common::units("syn-mlayer2-crossref-8bit.obu").remove(0);
+    let last = unit.len() - 1;
+    unit[last] ^= 0xff;
+    for (is_active, result) in [
+        (true, Ok(gst::FlowSuccess::Ok)),
+        (false, Err(gst::FlowError::Flushing)),
+    ] {
+        let mut harness = decoder(1);
+        harness.sinkpad().unwrap().set_active(is_active).unwrap();
+        assert_eq!(harness.push(timed_buffer(&unit, 0)), result);
+        assert_eq!(pull_all(&mut harness).len(), usize::from(is_active));
     }
 }
 
