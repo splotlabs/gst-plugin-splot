@@ -66,7 +66,7 @@ struct State {
     newest: Option<(u32, Option<gst::ClockTime>)>,
     /// The latest picture of each layer.
     shown: Vec<Shown>,
-    /// The last unit of the previous segment, until a later unit shows a picture.
+    /// The last unit of the previous segment.
     segment_end: Option<u32>,
     input: VideoCodecState<'static, Readable>,
     /// The format of the previous picture.
@@ -247,17 +247,16 @@ impl VideoDecoderImpl for SplotDec {
     ) -> Result<(), gst::LoggableError> {
         self.parent_decide_allocation(query)?;
         let pool = query.allocation_pools().next().and_then(|pool| pool.0);
+        // The base class does this later, but only an active pool accepts the state of a flush.
+        if let Some(pool) = &pool {
+            pool.set_active(true)?;
+        }
         let mut output = self.output();
-        let previous = std::mem::replace(&mut output.pool, pool);
-        if output.is_flushing {
-            // The flush started before this pool was known.
-            if let Some(pool) = previous {
-                pool.set_flushing(false);
-            }
-            if let Some(pool) = &output.pool {
-                pool.set_active(true)?;
-                pool.set_flushing(true);
-            }
+        if let Some(previous) = std::mem::replace(&mut output.pool, pool) {
+            previous.set_flushing(false);
+        }
+        if let Some(pool) = &output.pool {
+            pool.set_flushing(output.is_flushing);
         }
         Ok(())
     }
@@ -447,8 +446,12 @@ impl State {
         let layer = (picture.extended_layer_id(), picture.embedded_layer_id());
         let unit = unit_number(picture);
         let has_pts = picture.provenance().display.user_data & 1 == 1;
-        if self.segment_end.take_if(|end| unit > *end).is_some() {
-            self.shown.clear();
+        if let Some(end) = self.segment_end
+            && unit > end
+        {
+            // The other layers can still have pictures from before the segment.
+            let is_old = |shown: &Shown| shown.layer == layer && shown.unit <= end;
+            self.shown.retain(|shown| !is_old(shown));
         }
         let index = self.shown.iter().position(|shown| shown.layer == layer);
         let index = index.unwrap_or_else(|| {

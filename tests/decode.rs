@@ -538,6 +538,20 @@ fn a_layer_that_returns_has_the_time_of_the_other_one() {
             wrong
         );
     }
+
+    // Each layer has a picture of the first segment that comes after the start of the second one.
+    let mut harness = decoder(1);
+    for (unit, place) in complete[..2].iter().zip(places) {
+        harness.push(timed_buffer(unit, 200 + place)).unwrap();
+    }
+    harness.push_event(segment(gst::ClockTime::ZERO));
+    for (unit, place) in complete.iter().zip(places) {
+        harness.push(timed_buffer(unit, place)).unwrap();
+    }
+    let output = pull_all(&mut harness);
+    let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
+    let times: Vec<_> = times.collect();
+    assert_eq!(times, [200, 200, 203, 0, 203, 0, 1, 1, 2, 3, 2, 3, 4, 4]);
 }
 
 #[test]
