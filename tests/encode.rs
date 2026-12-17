@@ -585,31 +585,36 @@ fn a_stop_during_a_caps_change_keeps_the_old_caps() {
     let caps = raw_caps("I420", 64, 48);
     let event = |caps: &str| gst::event::Caps::new(&caps.parse().unwrap());
     let mut harness = encoder("", &caps);
-    let mut inputs = Vec::new();
-    let mut push = |harness: &mut Harness, range: std::ops::Range<u64>| {
-        for index in range {
-            let buffer = picture(&info(&caps), index, 0).0;
-            inputs.push(buffer.clone());
-            harness.push(buffer).unwrap();
+    let push = |harness: &mut Harness, range: std::ops::Range<u64>| {
+        let pictures = range.map(|index| picture(&info(&caps), index, 0).0);
+        let pictures: Vec<_> = pictures.collect();
+        for picture in &pictures {
+            harness.push(picture.clone()).unwrap();
         }
+        pictures
     };
-    push(&mut harness, 0..5);
+    // The element keeps no picture that it does not encode.
+    let is_released = |mut pictures: Vec<gst::Buffer>| {
+        let mut pictures = pictures.iter_mut();
+        pictures.all(|picture| picture.get_mut().is_some())
+    };
+    let dropped = push(&mut harness, 0..5);
     // The next element does not take the old packets.
     let pad = harness.sinkpad().unwrap();
     pad.set_active(false).unwrap();
     harness.push_event(event(&raw_caps("I420", 32, 32)));
+    assert!(is_released(dropped));
     pad.set_active(true).unwrap();
     harness.push_event(event(&caps));
-    push(&mut harness, 5..8);
+    let encoded = push(&mut harness, 5..8);
     assert!(harness.push_event(gst::event::Eos::new()));
+    assert!(is_released(encoded));
     let output = pull_all(&mut harness);
     let pts: Vec<_> = output.iter().map(|buffer| buffer.pts().unwrap()).collect();
     assert_eq!(pts, [5, 6, 7].map(|index| FRAME * index));
     assert_eq!(decoded_sizes(&output), [(64, 48); 3]);
     let caps = pad.current_caps().unwrap();
     assert_eq!(caps.structure(0).unwrap().get("width"), Ok(64));
-    // The element keeps no picture that it does not encode.
-    assert!(inputs.iter_mut().all(|input| input.get_mut().is_some()));
 }
 
 #[test]
