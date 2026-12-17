@@ -50,6 +50,8 @@ impl Default for Settings {
 struct Shown {
     layer: (ExtendedLayerId, EmbeddedLayerId),
     unit: u32,
+    /// The latest segment of a picture of this layer.
+    segment: u32,
     /// The unit has a timestamp of its own.
     has_pts: bool,
     /// The latest timestamp from upstream that a picture used.
@@ -66,8 +68,8 @@ struct State {
     newest: Option<(u32, Option<gst::ClockTime>)>,
     /// The latest picture of each layer.
     shown: Vec<Shown>,
-    /// The last unit of the previous segment.
-    segment_end: Option<u32>,
+    /// The number of segments after the first one.
+    segment: u32,
     input: VideoCodecState<'static, Readable>,
     /// The format of the previous picture.
     output: Option<Output>,
@@ -309,7 +311,7 @@ impl VideoDecoderImpl for SplotDec {
             frame_delay: u32::try_from(frame_delay).unwrap_or(u32::MAX),
             newest: None,
             shown: Vec::new(),
-            segment_end: None,
+            segment: 0,
             input: input.clone(),
             output: None,
             latency: gst::ClockTime::ZERO,
@@ -324,8 +326,10 @@ impl VideoDecoderImpl for SplotDec {
         let pts = frame.pts().or(frame.dts());
         let has_pts = pts.is_some();
         let pts = pts.or_else(|| self.state().as_ref()?.newest?.1);
+        let segment = self.state().as_ref().map_or(0, |state| state.segment);
+        let identity = u64::from(segment) << 33 | u64::from(number) << 1 | u64::from(has_pts);
         let props = DataProps::default()
-            .with_user_data(u64::from(number) << 1 | u64::from(has_pts))
+            .with_user_data(identity)
             .with_pts(to_props(pts))
             .with_duration(to_props(frame.duration()));
         let input = frame.input_buffer_owned().ok_or(gst::FlowError::Error)?;
@@ -390,10 +394,11 @@ impl VideoDecoderImpl for SplotDec {
         }
         if event.type_() == gst::EventType::Segment
             && let Some(state) = self.state().as_mut()
-            && let Some((newest, pts)) = &mut state.newest
         {
-            state.segment_end = Some(*newest);
-            *pts = None;
+            state.segment = state.segment.wrapping_add(1);
+            if let Some((_, pts)) = &mut state.newest {
+                *pts = None;
+            }
         }
         // No unit after these events refers to a unit before them.
         if matches!(
@@ -436,28 +441,27 @@ impl State {
         &mut self,
         picture: &Picture,
         duration: Option<gst::ClockTime>,
-        segment: &gst::Segment,
+        input: &gst::Segment,
     ) -> Option<gst::ClockTime> {
         let start = || {
             duration?;
-            segment.downcast_ref::<gst::ClockTime>()?.start()
+            input.downcast_ref::<gst::ClockTime>()?.start()
         };
         let pts = from_props(picture.props().pts).or_else(start)?;
         let layer = (picture.extended_layer_id(), picture.embedded_layer_id());
         let unit = unit_number(picture);
-        let has_pts = picture.provenance().display.user_data & 1 == 1;
-        if let Some(end) = self.segment_end
-            && unit > end
-        {
-            // The other layers can still have pictures from before the segment.
-            let is_old = |shown: &Shown| shown.layer == layer && shown.unit <= end;
-            self.shown.retain(|shown| !is_old(shown));
-        }
+        let identity = picture.provenance().display.user_data;
+        let has_pts = identity & 1 == 1;
+        let segment = u32::try_from(identity >> 33).unwrap_or(u32::MAX);
+        // The other layers can still have pictures from before the segment.
+        self.shown
+            .retain(|shown| shown.layer != layer || shown.segment >= segment);
         let index = self.shown.iter().position(|shown| shown.layer == layer);
         let index = index.unwrap_or_else(|| {
             self.shown.push(Shown {
                 layer,
                 unit,
+                segment,
                 has_pts,
                 pts,
                 time: pts,
@@ -468,6 +472,13 @@ impl State {
         let last = &mut self.shown[index];
         if last.unit != unit {
             last.unit = unit;
+            // A late picture of an older segment only continues the new one.
+            let is_late = segment < last.segment;
+            let (pts, has_pts) = if is_late {
+                (last.pts, false)
+            } else {
+                (pts, has_pts)
+            };
             let is_repeated = has_pts && last.has_pts && pts == last.pts;
             last.has_pts = has_pts;
             last.time = if pts > last.pts || is_repeated {
@@ -574,7 +585,6 @@ impl SplotDec {
             state.decoder.flush();
             state.newest = None;
             state.shown.clear();
-            state.segment_end = None;
         }
     }
 
@@ -803,9 +813,10 @@ impl SplotDec {
 }
 
 /// The base class number of the unit that shows `picture`. The lowest bit of the user data tells
-/// whether the unit has a timestamp of its own.
+/// whether the unit has a timestamp of its own, and the highest bits have its segment.
 fn unit_number(picture: &Picture) -> u32 {
-    u32::try_from(picture.provenance().display.user_data >> 1).unwrap_or(u32::MAX)
+    let number = picture.provenance().display.user_data >> 1 & u64::from(u32::MAX);
+    u32::try_from(number).unwrap_or(u32::MAX)
 }
 
 /// The decoder has no value for an unknown time, so a negative one shows it.

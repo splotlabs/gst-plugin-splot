@@ -433,11 +433,13 @@ fn latency(harness: &Harness) -> gst::ClockTime {
 #[test]
 fn a_new_segment_starts_new_timestamps() {
     let units = units("syn-frame-sef-families-64x64.ivf");
-    for frame_delay in [1, 3] {
+    for frame_delay in [1, 3, 4] {
         let mut harness = decoder(frame_delay);
         for (index, unit) in (50..).zip(&units) {
             harness.push(timed_buffer(unit, index)).unwrap();
         }
+        harness.push_event(segment(gst::ClockTime::ZERO));
+        harness.push(timed_buffer(&units[0], 10)).unwrap();
         harness.push_event(segment(gst::ClockTime::ZERO));
         for (index, unit) in (0..).zip(&units) {
             harness.push(timed_buffer(unit, index)).unwrap();
@@ -445,7 +447,7 @@ fn a_new_segment_starts_new_timestamps() {
         harness.push_event(gst::event::Eos::new());
         let output = pull_all(&mut harness);
         let times: Vec<_> = output.iter().map(|buffer| buffer.pts()).collect();
-        let expected = [50, 51, 52, 53, 0, 1, 2, 3].map(|index| Some(FRAME * index));
+        let expected = [50, 51, 52, 53, 10, 0, 1, 2, 3].map(|index| Some(FRAME * index));
         assert_eq!(times, expected, "frame delay {frame_delay}");
     }
 }
@@ -552,6 +554,29 @@ fn a_layer_that_returns_has_the_time_of_the_other_one() {
     let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
     let times: Vec<_> = times.collect();
     assert_eq!(times, [200, 200, 203, 0, 203, 0, 1, 1, 2, 3, 2, 3, 4, 4]);
+
+    // The picture of the second unit comes between the ones of the second segment.
+    for (is_timed, expected) in [
+        (true, [200, 200, 1, 1, 2, 3, 2, 3, 4, 4]),
+        (false, [0, 0, 0, 0, 1, 2, 1, 2, 3, 3]),
+    ] {
+        let mut harness = decoder(1);
+        for (index, (unit, place)) in complete.iter().zip(places).enumerate() {
+            if index == 2 {
+                harness.push_event(segment(gst::ClockTime::ZERO));
+            }
+            let place = if index < 2 { 200 + place } else { place };
+            let input = if is_timed {
+                timed_buffer(unit, place)
+            } else {
+                buffer(unit)
+            };
+            harness.push(input).unwrap();
+        }
+        let output = pull_all(&mut harness);
+        let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
+        assert_eq!(times.collect::<Vec<_>>(), expected, "timed: {is_timed}");
+    }
 }
 
 #[test]
