@@ -304,6 +304,27 @@ fn other_files_are_an_error() {
 }
 
 #[test]
+fn files_without_a_duration_are_seekable() {
+    let directory = std::env::temp_dir().join(format!("gstsplot-count-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let location = directory.join("count.ivf");
+    for (time_base, count) in [((1, 25), 0), ((1, 1000), 4), ((1, 25), 4)] {
+        std::fs::write(&location, ivf(*b"AV02", time_base, count, &records(OLK))).unwrap();
+        let pipeline = launch(&format!(
+            "{} ! splotivfparse ! appsink name=sink sync=false max-buffers=1",
+            filesrc(&location)
+        ));
+        common::play(&pipeline);
+        assert!(!samples(&pipeline, &appsink(&pipeline, "sink")).is_empty());
+        let mut query = gst::query::Seeking::new(gst::Format::Time);
+        assert!(pipeline.query(&mut query));
+        assert!(query.result().0, "{time_base:?}, {count} pictures");
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn a_seek_starts_at_a_keyframe_before_the_target() {
     // The header has a wrong picture count. The base class of GStreamer 1.28 keeps no index for
     // a file below 4096 bytes, and then each seek starts at the first record.

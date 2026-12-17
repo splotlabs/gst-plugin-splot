@@ -224,7 +224,9 @@ impl SplotIvfParse {
         let duration = rate
             .filter(|_| header.frame_count > 0)
             .and_then(|_| timestamp(&header, header.frame_count.into()));
-        parse.set_duration(duration, 0);
+        // Without a duration, the base class estimates it again after 50 records, as it does by
+        // default.
+        parse.set_duration(duration, 50);
         let stream = stream.build();
         if parse.src_pad().current_caps().as_ref() != Some(&stream) {
             parse.src_pad().push_event(gst::event::Caps::new(&stream));
