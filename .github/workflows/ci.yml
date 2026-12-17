@@ -66,11 +66,20 @@ jobs:
           excludes validator splot-decode splot-encode
 
   test:
+    name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-latest, windows-latest]
+        include:
+          # A clean system shows that the packages of the guide are sufficient.
+          - os: ubuntu-22.04
+            container: ubuntu:22.04
+          - os: ubuntu-24.04
+            container: ubuntu:24.04
+          - os: macos-latest
+          - os: windows-latest
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     timeout-minutes: 90
     defaults:
       run:
@@ -79,15 +88,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install GStreamer (Linux)
+      - name: Install GStreamer and rustup (Linux)
         if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          # The libunwind of LLVM on the runner is in conflict with the one that GStreamer needs.
-          sudo apt-get install -y --no-install-recommends libunwind-dev \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-base-apps \
-            gstreamer1.0-plugins-good
+          apt-get update
+          packages="$(sed -n 's/.*sudo apt install \([a-z0-9. -]*\).*/\1/p' README.md)"
+          # shellcheck disable=SC2086
+          apt-get install -y $packages
+          apt-get install -y curl
+          curl --fail --silent --show-error --location https://sh.rustup.rs |
+            sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install GStreamer (macOS)
         if: runner.os == 'macOS'
         run: brew install pkgconf gstreamer
