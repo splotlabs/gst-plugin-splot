@@ -111,7 +111,7 @@ pub fn appsink(pipeline: &gst::Pipeline, name: &str) -> gst_app::AppSink {
 }
 
 /// The error or the warning that an element posted.
-fn error(pipeline: &gst::Pipeline) -> Option<String> {
+pub fn error(pipeline: &gst::Pipeline) -> Option<String> {
     let bus = pipeline.bus().unwrap();
     let message = bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])?;
     Some(format!("{message:?}"))

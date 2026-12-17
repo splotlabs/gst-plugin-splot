@@ -345,6 +345,31 @@ fn a_damaged_unit_gives_a_warning_and_decoding_continues() {
 }
 
 #[test]
+fn damage_after_a_picture_gives_one_keyframe_request() {
+    let mut units = units("syn-msdo-two-streams-10bit.obu");
+    let complete = units.clone();
+    // The first layer is complete before the damage in the second one.
+    *units[0].last_mut().unwrap() ^= 0xff;
+    let mut harness = decoder(1);
+    let mut requests = Vec::new();
+    for (index, unit) in (0..).zip(units.iter().chain(&complete)) {
+        let mut input = timed_buffer(unit, index);
+        if index % 5 != 0 {
+            let input = input.get_mut().unwrap();
+            input.set_flags(gst::BufferFlags::DELTA_UNIT);
+        }
+        harness.push(input).unwrap();
+        while let Some(event) = harness.try_pull_upstream_event() {
+            if gst_video::ForceKeyUnitEvent::is(&event) {
+                requests.push(index);
+            }
+        }
+    }
+    assert_eq!(requests, [1]);
+    assert_eq!(pull_all(&mut harness).len(), 1 + reference(&complete).len());
+}
+
+#[test]
 fn a_start_in_the_middle_waits_for_a_random_access_point() {
     let units = units("syn-scaled-random-420-10bit-200x150-q200.ivf");
     let pictures = reference(&units).len();
@@ -450,6 +475,19 @@ fn a_new_segment_starts_new_timestamps() {
         let expected = [50, 51, 52, 53, 10, 0, 1, 2, 3].map(|index| Some(FRAME * index));
         assert_eq!(times, expected, "frame delay {frame_delay}");
     }
+
+    // The decoder holds the picture of the first segment, which has no timestamp.
+    let mut harness = decoder(3);
+    harness.push_event(segment(FRAME * 10));
+    harness.push(buffer(&units[0])).unwrap();
+    harness.push_event(segment(FRAME * 50));
+    for unit in &units {
+        harness.push(buffer(unit)).unwrap();
+    }
+    harness.push_event(gst::event::Eos::new());
+    let output = pull_all(&mut harness);
+    let times: Vec<_> = output.iter().map(|buffer| buffer.pts()).collect();
+    assert_eq!(times, [10, 50, 51, 52, 53].map(|index| Some(FRAME * index)));
 }
 
 #[test]
@@ -778,7 +816,10 @@ fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
             is_interrupted.store(true, Ordering::SeqCst);
             common::play(&pipeline);
             send();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while is_interrupted.load(Ordering::SeqCst) {
+                let error = common::error(&pipeline);
+                assert!(std::time::Instant::now() < end, "no query: {error:?}");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let pad = source.static_pad("src").unwrap();

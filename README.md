@@ -171,6 +171,9 @@ GRAY10_LE32 for 10-bit video.
 - Each picture has the timestamp of the unit that shows it. An IVF record can contain several
   units with one timestamp, and only the first unit has it. The decoder then adds the duration of
   one picture for each later unit.
+- When a new segment starts without a flush, a picture of the old segment can come after a picture
+  of the new one. Its timestamp is not valid in the new segment, so it follows the picture before
+  it.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
   timestamp of the unit. `extended-layer` and `embedded-layer` select one layer. The caps change
   when the size changes. When a stream has no timestamps and the first layer is not in each unit,
