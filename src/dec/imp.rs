@@ -55,6 +55,7 @@ struct Shown {
     /// The latest timestamp from upstream that a picture used.
     pts: gst::ClockTime,
     time: gst::ClockTime,
+    duration: Option<gst::ClockTime>,
 }
 
 struct State {
@@ -410,6 +411,7 @@ impl State {
                 has_pts,
                 pts,
                 time,
+                duration,
             });
             return Some(time);
         };
@@ -421,8 +423,10 @@ impl State {
                 last.pts = pts;
                 pts.max(last.time)
             } else {
-                last.time.saturating_add(duration.unwrap_or_default())
+                let previous = last.duration.or(duration);
+                last.time.saturating_add(previous.unwrap_or_default())
             };
+            last.duration = duration;
         }
         Some(last.time)
     }
@@ -554,13 +558,14 @@ impl SplotDec {
     /// is lost too. Send them again when a frame delay above 1 must keep it.
     fn recover(&self, error: &DecodeError) -> Result<gst::FlowSuccess, gst::FlowError> {
         // The pictures before the error are complete.
+        let mut flow = Ok(gst::FlowSuccess::Ok);
         loop {
             let result = match self.state().as_mut() {
                 Some(state) => state.decoder.get_picture(),
                 None => break,
             };
             let Ok(Some(picture)) = result else { break };
-            self.show(&picture)?;
+            flow = flow.and(self.show(&picture));
         }
         let obj = self.obj();
         let (newest, is_first) = match self.state().as_mut() {
@@ -587,13 +592,13 @@ impl SplotDec {
                 ["{error}"]
             );
         }
-        gst_video::video_decoder_error!(
+        flow.and(gst_video::video_decoder_error!(
             obj,
             1,
             gst::StreamError::Decode,
             ("Cannot decode the AV2 stream."),
             ["{error}"]
-        )
+        ))
     }
 
     /// Sends `picture` downstream with the timing of the unit that shows it.

@@ -173,15 +173,19 @@ fn known_timestamps_have_priority_over_the_frame_rate() {
     let repeated = [Some(0), Some(5), Some(5), Some(47)];
     assert_eq!(decode(&in_order, &repeated), [0, 5, 5, 47]);
 
-    // With a variable rate, the caps have the maximum.
+    // With a variable rate, the caps have the shortest duration for a unit without its own one.
     let caps = format!("{UNITS},framerate=0/1,max-framerate=25/1");
     let mut harness = harness("splotdec frame-delay=1", &caps);
-    harness.push(timed_buffer(&in_order[0], 0)).unwrap();
-    for unit in &in_order[1..] {
-        harness.push(buffer(unit)).unwrap();
+    let durations = [Some(80), Some(20), None, None];
+    for (index, (unit, duration)) in in_order.iter().zip(durations).enumerate() {
+        let mut input = buffer(unit);
+        let input_ref = input.get_mut().unwrap();
+        input_ref.set_pts((index == 0).then_some(gst::ClockTime::ZERO));
+        input_ref.set_duration(duration.map(ms));
+        harness.push(input).unwrap();
     }
     let times: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
-    assert_eq!(times, [0, 1, 2, 3].map(|index| Some(FRAME * index)));
+    assert_eq!(times, [0, 80, 100, 140].map(|time| Some(ms(time))));
 
     // The decoder shows the pictures of this stream in another order than it gets them.
     let reordered = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
@@ -597,6 +601,27 @@ struct Tracked(std::sync::Arc<Vec<u8>>);
 impl AsRef<[u8]> for Tracked {
     fn as_ref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+#[test]
+fn damage_releases_the_input_when_a_picture_is_refused() {
+    let units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let mut harness = decoder(8);
+    let inputs = units[..3].iter().cloned().map(std::sync::Arc::new);
+    let inputs: Vec<_> = inputs.collect();
+    for input in &inputs {
+        let buffer = gst::Buffer::from_slice(Tracked(input.clone()));
+        harness.push(buffer).unwrap();
+    }
+    harness.sinkpad().unwrap().set_active(false).unwrap();
+    for _ in 0..2 {
+        let _ = harness.push(timed_buffer(&[1, 8, 1, 0xff], 99));
+        // The next push finds the error and the pictures before it.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    for input in &inputs {
+        assert_eq!(std::sync::Arc::strong_count(input), 1);
     }
 }
 
