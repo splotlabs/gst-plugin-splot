@@ -43,6 +43,16 @@ fn pull_samples(harness: &mut Harness) -> Vec<(gst::Buffer, VideoInfo)> {
     output
 }
 
+/// The timestamps of `output` in frames. A timestamp between two frames fails the test.
+fn frames(output: &[gst::Buffer]) -> Vec<u64> {
+    let frame = |buffer: &gst::Buffer| {
+        let pts = buffer.pts().unwrap();
+        assert_eq!(pts.nseconds() % FRAME.nseconds(), 0, "{pts}");
+        pts / FRAME
+    };
+    output.iter().map(frame).collect()
+}
+
 fn decoder(frame_delay: u32) -> Harness {
     let description = format!("splotdec threads=4 frame-delay={frame_delay}");
     harness(&description, &format!("{UNITS},framerate=25/1"))
@@ -415,28 +425,32 @@ fn damage_after_a_picture_gives_one_keyframe_request() {
 }
 
 #[test]
-fn a_flush_cancels_the_keyframe_request_of_the_next_unit() {
+fn a_flush_or_a_new_stream_cancels_the_keyframe_request_of_the_next_unit() {
     let complete = units("syn-xlayer-independent-reset-8bit.obu");
     let mut damaged = complete[1].clone();
     let end = damaged.len();
     for byte in &mut damaged[end - 20..] {
         *byte ^= 0xff;
     }
-    for is_flushed in [false, true] {
+    for (between, expected) in [("nothing", 1), ("flush", 0), ("stream start", 0)] {
         let mut harness = decoder(1);
         harness.push(timed_buffer(&complete[0], 0)).unwrap();
         harness.push(timed_buffer(&damaged, 1)).unwrap();
-        if is_flushed {
-            harness.push_event(gst::event::FlushStart::new());
-            harness.push_event(gst::event::FlushStop::new(true));
-            harness.push_event(segment(gst::ClockTime::ZERO));
+        match between {
+            "flush" => {
+                harness.push_event(gst::event::FlushStart::new());
+                harness.push_event(gst::event::FlushStop::new(true));
+            }
+            "stream start" => _ = harness.push_event(gst::event::StreamStart::new("next")),
+            _ => {}
         }
+        harness.push_event(segment(gst::ClockTime::ZERO));
         harness.push(timed_buffer(&complete[0], 2)).unwrap();
         let mut requests = 0;
         while let Some(event) = harness.try_pull_upstream_event() {
             requests += usize::from(gst_video::ForceKeyUnitEvent::is(&event));
         }
-        assert_eq!(requests, usize::from(!is_flushed), "flushed: {is_flushed}");
+        assert_eq!(requests, expected, "{between}");
     }
 }
 
@@ -450,11 +464,31 @@ fn the_units_up_to_a_random_access_point_count_as_one_error() {
         *byte ^= 0xff;
     }
     let caps = format!("{UNITS},framerate=25/1");
-    let mut harness = harness("splotdec threads=4 frame-delay=1 max-errors=1", &caps);
-    for (index, unit) in (0..).zip(&units) {
-        let result = harness.push(timed_buffer(unit, index));
-        assert_eq!(result, Ok(gst::FlowSuccess::Ok), "unit {index}");
+    // With `max-errors=0`, the first error stops the stream. The decoder can find the damage some
+    // units later.
+    for (max_errors, is_stopped) in [(1, false), (0, true)] {
+        let description = format!("splotdec threads=4 frame-delay=1 max-errors={max_errors}");
+        let mut harness = harness(&description, &caps);
+        let mut results = (0..).zip(&units).map(|(index, unit)| {
+            let result = harness.push(timed_buffer(unit, index));
+            assert!(matches!(result, Ok(_) | Err(gst::FlowError::Error)));
+            result
+        });
+        let is_error = results.any(|result| result.is_err());
+        assert_eq!(is_error, is_stopped, "max-errors {max_errors}");
     }
+}
+
+#[test]
+fn an_own_timestamp_can_take_a_start_time_that_no_picture_used() {
+    // Without a frame rate and a duration, the first picture has no time.
+    let units = units("syn-2seq-crop-intra-64x64.obu");
+    let mut harness = common::harness("splotdec threads=4 frame-delay=1", UNITS);
+    harness.push(buffer(&units[0])).unwrap();
+    harness.push(timed_buffer(&units[0], 0)).unwrap();
+    harness.push_event(gst::event::Eos::new());
+    let times: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
+    assert_eq!(times, [None, Some(gst::ClockTime::ZERO)]);
 }
 
 #[test]
@@ -580,10 +614,7 @@ fn a_new_segment_starts_new_timestamps() {
         }
         harness.push_event(gst::event::Eos::new());
         let output = pull_all(&mut harness);
-        let mut times: Vec<_> = output
-            .iter()
-            .map(|buffer| buffer.pts().unwrap() / FRAME)
-            .collect();
+        let mut times = frames(&output);
         // The decoder shows the layers in turns of several units.
         times.sort_unstable();
         let shown = std::iter::once(10).chain(50..).take(units.len() + 1);
@@ -603,8 +634,7 @@ fn a_new_segment_starts_new_timestamps() {
     harness.push_event(segment(FRAME * 2));
     harness.push(timed_buffer(&units[3], 2)).unwrap();
     let output = pull_all(&mut harness);
-    let times: Vec<_> = output.iter().map(|b| b.pts().unwrap() / FRAME).collect();
-    assert_eq!(times, [125, 125, 25, 25, 2, 2, 2, 2]);
+    assert_eq!(frames(&output), [125, 125, 25, 25, 2, 2, 2, 2]);
 
     // The new segment starts with a unit that has no timestamp and no duration.
     let mut harness = common::harness("splotdec threads=4 frame-delay=1", UNITS);
@@ -620,10 +650,11 @@ fn a_new_segment_starts_new_timestamps() {
     harness.push(buffer(&units[0])).unwrap();
     harness.push_event(gst::event::Eos::new());
     let output = pull_all(&mut harness);
-    let times: Vec<_> = output.iter().map(|b| b.pts().map(|t| t / FRAME)).collect();
+    let times: Vec<_> = output.iter().map(|b| b.pts()).collect();
+    let expected = [Some(125), Some(125), Some(126), None, Some(25), None];
     assert_eq!(
         times,
-        [Some(125), Some(125), Some(126), None, Some(25), None]
+        expected.map(|index| index.map(|index| FRAME * index))
     );
 }
 
@@ -727,9 +758,10 @@ fn a_layer_that_returns_has_the_time_of_the_other_one() {
         harness.push(timed_buffer(unit, place)).unwrap();
     }
     let output = pull_all(&mut harness);
-    let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
-    let times: Vec<_> = times.collect();
-    assert_eq!(times, [200, 200, 203, 0, 0, 0, 1, 1, 2, 3, 2, 3, 4, 4]);
+    assert_eq!(
+        frames(&output),
+        [200, 200, 203, 0, 0, 0, 1, 1, 2, 3, 2, 3, 4, 4]
+    );
 
     // The picture of the second unit comes between the ones of the second segment.
     for (is_timed, expected) in [
@@ -750,8 +782,7 @@ fn a_layer_that_returns_has_the_time_of_the_other_one() {
             harness.push(input).unwrap();
         }
         let output = pull_all(&mut harness);
-        let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
-        assert_eq!(times.collect::<Vec<_>>(), expected, "timed: {is_timed}");
+        assert_eq!(frames(&output), expected, "timed: {is_timed}");
     }
 }
 
@@ -790,8 +821,7 @@ fn a_held_picture_of_one_layer_has_the_time_of_its_unit() {
             harness.push(input).unwrap();
         }
         let output = pull_all(&mut harness);
-        let times: Vec<_> = output.iter().map(|b| b.pts().unwrap() / FRAME).collect();
-        assert_eq!(times, expected, "timed: {is_timed}");
+        assert_eq!(frames(&output), expected, "timed: {is_timed}");
     }
 }
 
@@ -999,8 +1029,9 @@ fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
             send();
             let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while is_interrupted.load(Ordering::SeqCst) {
-                let error = common::error(&pipeline);
-                assert!(std::time::Instant::now() < end, "no query: {error:?}");
+                // The bus keeps the error until the wait ends.
+                let is_late = std::time::Instant::now() >= end;
+                assert!(!is_late, "no query: {:?}", common::error(&pipeline));
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let pad = source.static_pad("src").unwrap();

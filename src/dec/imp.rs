@@ -52,7 +52,8 @@ struct Shown {
     unit: u32,
     /// The latest segment of a picture of this layer.
     segment: u32,
-    /// The unit has a timestamp of its own.
+    /// The time is a timestamp of the unit, or no picture used it. A later unit with the same
+    /// timestamp then repeats it.
     has_pts: bool,
     /// The latest timestamp from upstream that a picture used.
     pts: gst::ClockTime,
@@ -444,9 +445,13 @@ impl VideoDecoderImpl for SplotDec {
         if matches!(
             event.type_(),
             gst::EventType::StreamStart | gst::EventType::SegmentDone
-        ) && let Err(error) = self.end_stream()
-        {
-            gst::debug!(CAT, imp = self, "Cannot show the last pictures: {error}");
+        ) {
+            if let Err(error) = self.end_stream() {
+                gst::debug!(CAT, imp = self, "Cannot show the last pictures: {error}");
+            }
+            if let Some(state) = self.state().as_mut() {
+                state.is_sync_due = false;
+            }
         }
         self.parent_sink_event(event)
     }
@@ -542,9 +547,11 @@ impl State {
         self.units
             .retain(|known| known.0 != unit && newest.wrapping_sub(known.0) <= held);
         self.units.push((unit, time));
-        if is_start {
-            // Without a duration, all pictures would have the time of the start.
-            duration?;
+        if is_start && duration.is_none() {
+            // Without a duration, all pictures would have the time of the start. No picture uses
+            // the time, so a later unit with this timestamp can take it.
+            self.shown[index].has_pts = true;
+            return None;
         }
         Some(time)
     }
@@ -717,7 +724,8 @@ impl SplotDec {
                 }
             }
         }
-        // The units after the error continue the times of the pictures before it.
+        // The units after the error keep the clock. A unit without a timestamp that comes after a
+        // failed unit of its record still gets the timestamp of the record.
         if let Some(state) = self.state().as_mut() {
             state.decoder.flush();
         }
@@ -769,16 +777,16 @@ impl SplotDec {
             obj.release_frame(frame);
         }
         if let Some(mut frame) = frame {
+            frame.set_pts(time);
+            obj.allocate_output_frame(&mut frame, None)?;
+            let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;
+            copy(picture, buffer, &info)?;
             if let (Some(state), Some(time)) = (self.state().as_mut(), time) {
                 let segment = state
                     .finished
                     .map_or(segment, |(last, _)| last.max(segment));
                 state.finished = Some((segment, time));
             }
-            frame.set_pts(time);
-            obj.allocate_output_frame(&mut frame, None)?;
-            let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;
-            copy(picture, buffer, &info)?;
             return obj.finish_frame(frame);
         }
         // A unit with several layers shows one picture for each layer. The base class takes only

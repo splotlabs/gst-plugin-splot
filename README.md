@@ -172,8 +172,8 @@ GRAY10_LE32 for 10-bit video.
   units with one timestamp, and only the first unit has it. The decoder then adds the duration of
   one picture for each later unit.
 - When a new segment starts without a flush, a picture of the old segment can come after a picture
-  of the new one. Its timestamp is not valid in the new segment, so it gets the time of the latest
-  picture of the new segment.
+  of the new one. Its timestamp is not valid in the new segment, so it gets the highest time that a
+  picture of the new segment has.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
   timestamp of the unit. A layer can show a later unit before another layer shows a held picture.
   The buffer of that picture then has an earlier time than the buffer before it. `extended-layer`
