@@ -270,6 +270,17 @@ fn the_latency_is_the_time_of_the_units_in_work() {
     harness.push_event(gst::event::Eos::new());
     assert!(harness.try_pull().is_some());
     assert_eq!(latency(&harness), FRAME * 4);
+
+    // The decoder shows the first picture after four more units. They are in records of three, and
+    // the latest record arrived three units after the first one.
+    let units = common::units("syn-frame-olk-leading-ra-64x64.ivf");
+    let mut harness = decoder(1);
+    for (index, unit) in (0..).zip(units.iter().chain(&units[..1])) {
+        let pts = (index % 3 == 0).then_some(index);
+        harness.push(input(unit, pts, None)).unwrap();
+    }
+    assert_eq!(frames(&pull_all(&mut harness)), [0]);
+    assert_eq!(latency(&harness), FRAME * 3);
 }
 
 #[test]
@@ -417,7 +428,13 @@ fn a_discarded_unit_gives_its_record_the_timestamp() {
     // With this property, the base class discards the units up to a random access point also at
     // the start, after a flush and after a gap. The first unit of the record has the timestamp.
     let units = units("syn-2seq-crop-intra-64x64.obu");
-    for before in ["start", "flush", "gap"] {
+    for (before, pts, dts) in [
+        ("start", Some(5), None),
+        ("start", None, Some(5)),
+        ("start", Some(5), Some(3)),
+        ("flush", Some(5), None),
+        ("gap", Some(5), None),
+    ] {
         let mut harness = common::harness(
             "splotdec threads=4 frame-delay=1 automatic-request-sync-points=true",
             &format!("{UNITS},framerate=25/1"),
@@ -440,13 +457,18 @@ fn a_discarded_unit_gives_its_record_the_timestamp() {
             }
             _ => {}
         }
-        let mut discarded = input(&units[1], Some(5), None);
+        let mut discarded = input(&units[1], pts, None);
         let discarded_ref = discarded.get_mut().unwrap();
+        discarded_ref.set_dts(dts.map(|dts| FRAME * dts));
         discarded_ref.set_flags(gst::BufferFlags::DELTA_UNIT);
         harness.push(discarded).unwrap();
         harness.push(input(&units[0], None, None)).unwrap();
         harness.push(input(&units[1], None, None)).unwrap();
-        assert_eq!(frames(&pull_all(&mut harness)), [5, 6], "{before}");
+        assert_eq!(
+            frames(&pull_all(&mut harness)),
+            [5, 6],
+            "{before} {pts:?} {dts:?}"
+        );
     }
 
     // The picture before the gap comes out after it and already has the time of the record.
@@ -469,6 +491,51 @@ fn a_discarded_unit_gives_its_record_the_timestamp() {
     harness.push(input(&units[0], None, None)).unwrap();
     harness.push(input(&units[0], None, None)).unwrap();
     assert_eq!(frames(&pull_all(&mut harness)), [0, 1, 2, 3]);
+}
+
+#[test]
+fn a_probe_of_the_application_can_change_the_timestamps() {
+    let units = units("syn-2seq-crop-intra-64x64.obu");
+    let subtract = |_: &gst::Pad, info: &mut gst::PadProbeInfo| {
+        let buffer = info.buffer_mut().unwrap().make_mut();
+        buffer.set_pts(buffer.pts().map(|pts| pts - FRAME * 100));
+        gst::PadProbeReturn::Ok
+    };
+    // The base class discards the first unit of the record.
+    let pipeline = launch(&format!(
+        "appsrc name=source format=time caps={UNITS},framerate=25/1 \
+         ! splotdec name=decoder automatic-request-sync-points=true ! appsink name=sink"
+    ));
+    let pad = pipeline.by_name("decoder").unwrap().static_pad("sink");
+    pad.unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, subtract)
+        .unwrap();
+    let source = pipeline.by_name("source").unwrap();
+    let source = source.downcast::<gst_app::AppSrc>().unwrap();
+    let mut discarded = input(&units[1], Some(105), None);
+    let discarded_ref = discarded.get_mut().unwrap();
+    discarded_ref.set_flags(gst::BufferFlags::DELTA_UNIT);
+    source.push_buffer(discarded).unwrap();
+    source.push_buffer(input(&units[0], None, None)).unwrap();
+    source.push_buffer(input(&units[1], None, None)).unwrap();
+    source.end_of_stream().unwrap();
+    common::play(&pipeline);
+    let samples = samples(&pipeline, &appsink(&pipeline, "sink"));
+    let output = samples.iter().map(|sample| sample.buffer().unwrap());
+    let output: Vec<_> = output.map(gst::BufferRef::to_owned).collect();
+    assert_eq!(frames(&output), [5, 6]);
+    pipeline.set_state(gst::State::Null).unwrap();
+
+    // This probe comes after the caps.
+    let caps = format!("{UNITS},framerate=25/1");
+    let mut harness = harness("splotdec name=decoder frame-delay=1", &caps);
+    let bin = harness.element().unwrap().downcast::<gst::Bin>().unwrap();
+    let pad = bin.by_name("decoder").unwrap().static_pad("sink").unwrap();
+    pad.add_probe(gst::PadProbeType::BUFFER, subtract).unwrap();
+    for pts in [Some(100), None, None, Some(103), None] {
+        harness.push(input(&units[0], pts, None)).unwrap();
+    }
+    assert_eq!(frames(&pull_all(&mut harness)), [0, 1, 2, 3, 4]);
 }
 
 /// The number of keyframe requests that went upstream.

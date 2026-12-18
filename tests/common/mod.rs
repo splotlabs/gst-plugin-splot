@@ -127,10 +127,6 @@ pub fn play(pipeline: &gst::Pipeline) {
     assert!(result.is_ok(), "no start: {:?}", error(pipeline));
 }
 
-/// The next sample of `sink`.
-///
-/// # Panics
-/// Panics with the error of an element when no sample comes for a minute.
 /// The result of `call`, which must end in 60 s. A test that holds buffers of a pool releases
 /// them when it fails, so the call can end then.
 pub fn within<T: Send + 'static>(what: &str, call: impl FnOnce() -> T + Send + 'static) -> T {
@@ -142,6 +138,10 @@ pub fn within<T: Send + 'static>(what: &str, call: impl FnOnce() -> T + Send + '
         .unwrap_or_else(|_| panic!("{what} does not end"))
 }
 
+/// The next sample of `sink`.
+///
+/// # Panics
+/// Panics with the error of an element when no sample comes for a minute.
 pub fn sample(pipeline: &gst::Pipeline, sink: &gst_app::AppSink) -> gst::Sample {
     let sample = sink.try_pull_sample(60 * gst::ClockTime::SECOND);
     sample.unwrap_or_else(|| panic!("no sample: {:?}", error(pipeline)))

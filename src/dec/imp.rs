@@ -63,6 +63,8 @@ struct Shown {
 
 struct State {
     decoder: Decoder,
+    /// Sets `record`.
+    probe: Option<gst::PadProbeId>,
     /// The number of temporal units that the decoder works on at the same time.
     frame_delay: u32,
     /// The latest timestamp at the sink pad. Only the first unit of a container record has the
@@ -197,19 +199,6 @@ impl ObjectImpl for SplotDec {
         let obj = self.obj();
         obj.set_packetized(true);
         obj.set_needs_format(true);
-        // The base class can discard the first unit of a record, for example after an error. The
-        // later units of the record still need its timestamp.
-        let this = self.downgrade();
-        let probe = move |_: &gst::Pad, info: &mut gst::PadProbeInfo| {
-            if let Some(this) = this.upgrade()
-                && let Some(buffer) = info.buffer()
-                && let Some(state) = this.state().as_mut()
-            {
-                state.record = buffer.pts().or(buffer.dts()).or(state.record);
-            }
-            gst::PadProbeReturn::Ok
-        };
-        obj.sink_pad().add_probe(gst::PadProbeType::BUFFER, probe);
     }
 }
 
@@ -265,7 +254,10 @@ impl ElementImpl for SplotDec {
 
 impl VideoDecoderImpl for SplotDec {
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
-        *self.state() = None;
+        let state = self.state().take();
+        if let Some(probe) = state.and_then(|state| state.probe) {
+            self.obj().sink_pad().remove_probe(probe);
+        }
         *self.output() = OutputPool::default();
         Ok(())
     }
@@ -333,8 +325,10 @@ impl VideoDecoderImpl for SplotDec {
         // The base class keeps the latency of the previous start.
         self.obj()
             .set_latency(gst::ClockTime::ZERO, gst::ClockTime::ZERO);
+        let probe = self.read_timestamps();
         *self.state() = Some(State {
             decoder,
+            probe,
             frame_delay: u32::try_from(frame_delay).unwrap_or(u32::MAX),
             record: None,
             newest: None,
@@ -395,6 +389,8 @@ impl VideoDecoderImpl for SplotDec {
                 let mut state = self.state();
                 let state = state.as_mut().ok_or(gst::FlowError::NotNegotiated)?;
                 state.newest = Some(number);
+                // A later probe can change the timestamp.
+                state.record = pts;
                 state.advance(&data, props, &mut is_sent)
             };
             match result {
@@ -665,6 +661,26 @@ impl SplotDec {
         if let Some(pool) = &output.pool {
             pool.set_flushing(output.is_flushing || output.is_stopping);
         }
+    }
+
+    /// Reads each timestamp before the base class, which can discard the first unit of a record, for
+    /// example after an error. The later units of the record still need its timestamp.
+    fn read_timestamps(&self) -> Option<gst::PadProbeId> {
+        let this = self.downgrade();
+        let probe = move |_: &gst::Pad, info: &mut gst::PadProbeInfo| {
+            if let Some(this) = this.upgrade()
+                && let Some(buffer) = info.buffer()
+                && let Some(state) = this.state().as_mut()
+            {
+                state.record = buffer.pts().or(buffer.dts()).or(state.record);
+            }
+            gst::PadProbeReturn::Ok
+        };
+        // The probes run in the order of their installation. The application can change the
+        // timestamps in the ones before the start.
+        self.obj()
+            .sink_pad()
+            .add_probe(gst::PadProbeType::BUFFER, probe)
     }
 
     fn is_live(&self) -> bool {
