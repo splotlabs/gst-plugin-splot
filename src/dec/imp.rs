@@ -78,6 +78,10 @@ struct State {
     has_failed: bool,
     /// The unit that failed had no frame, so the next unit asks for a keyframe.
     is_sync_due: bool,
+    /// The unit and the time of the recently shown units.
+    units: Vec<(u32, gst::ClockTime)>,
+    /// The segment and the time of the latest picture that went to `finish_frame`.
+    finished: Option<(u32, gst::ClockTime)>,
 }
 
 /// The properties of a picture that need a negotiation when they change.
@@ -321,6 +325,8 @@ impl VideoDecoderImpl for SplotDec {
             latency: gst::ClockTime::ZERO,
             has_failed: false,
             is_sync_due: false,
+            units: Vec::new(),
+            finished: None,
         });
         Ok(())
     }
@@ -484,12 +490,9 @@ impl State {
         let segment = u32::try_from(identity >> 34).unwrap_or(u32::MAX);
         // The timestamp of an older segment is not valid in the new one.
         let newer = self.shown.iter().filter(|shown| shown.segment > segment);
-        if let Some(time) = newer.map(|shown| shown.time).max() {
-            return Some(time);
-        }
-        if is_start {
+        if let Some((_, time)) = newer.map(|shown| (shown.segment, shown.time)).max() {
             // Without a duration, all pictures would have the time of the start.
-            duration?;
+            return (!is_start || duration.is_some()).then_some(time);
         }
         // The other layers can still have pictures from before the segment.
         self.shown
@@ -511,8 +514,10 @@ impl State {
         if last.unit != unit {
             last.unit = unit;
             let is_repeated = has_pts && last.has_pts && pts == last.pts;
-            last.has_pts = has_pts;
-            last.time = if pts > last.pts || is_repeated {
+            let is_given = pts > last.pts || is_repeated;
+            // Only a timestamp that gave the time can repeat.
+            last.has_pts = has_pts && is_given;
+            last.time = if is_given {
                 last.pts = pts;
                 pts.max(last.time)
             } else {
@@ -521,11 +526,25 @@ impl State {
             };
             last.duration = duration;
         }
-        // A layer that was not in the units before this one has an earlier time.
+        // A layer that was not in the units before this one has an earlier time. Another layer can
+        // have shown later units since it showed this one.
         let layers = self.shown.iter().filter(|shown| shown.unit == unit);
-        let time = layers.map(|shown| shown.time).max()?;
+        let known = self.units.iter().filter(|known| known.0 == unit);
+        let time = layers
+            .map(|shown| shown.time)
+            .chain(known.map(|known| known.1))
+            .max()?;
         for shown in self.shown.iter_mut().filter(|shown| shown.unit == unit) {
             shown.time = time;
+        }
+        let newest = self.newest.map_or(unit, |(newest, _)| newest);
+        let held = self.frame_delay + MAX_HELD_UNITS;
+        self.units
+            .retain(|known| known.0 != unit && newest.wrapping_sub(known.0) <= held);
+        self.units.push((unit, time));
+        if is_start {
+            // Without a duration, all pictures would have the time of the start.
+            duration?;
         }
         Some(time)
     }
@@ -616,6 +635,7 @@ impl SplotDec {
             state.decoder.flush();
             state.newest = None;
             state.shown.clear();
+            state.units.clear();
         }
     }
 
@@ -697,7 +717,10 @@ impl SplotDec {
                 }
             }
         }
-        self.reset_decoder();
+        // The units after the error continue the times of the pictures before it.
+        if let Some(state) = self.state().as_mut() {
+            state.decoder.flush();
+        }
         self.release_frames(|_| true);
         // Each unit up to the next random access point can fail for the same reason, so only the
         // first error counts.
@@ -729,12 +752,29 @@ impl SplotDec {
         } else {
             period.or(own)
         };
-        let time = match self.state().as_mut() {
-            Some(state) => state.time(picture, duration),
+        let segment =
+            u32::try_from(picture.provenance().display.user_data >> 34).unwrap_or(u32::MAX);
+        let (time, finished) = match self.state().as_mut() {
+            Some(state) => (state.time(picture, duration), state.finished),
             None => return Err(gst::FlowError::Flushing),
         };
         self.update_latency(picture, time, duration.unwrap_or(caps::FALLBACK_PERIOD));
-        if let Some(mut frame) = obj.frame(unit_number(picture).cast_signed()) {
+        let mut frame = obj.frame(unit_number(picture).cast_signed());
+        // The base class takes a time below the one of the previous frame as a reordered output,
+        // and then replaces the later times too. Another layer can show a later unit first.
+        let is_behind = time
+            .zip(finished)
+            .is_some_and(|(time, (last_segment, last))| segment <= last_segment && time < last);
+        if is_behind && let Some(frame) = frame.take() {
+            obj.release_frame(frame);
+        }
+        if let Some(mut frame) = frame {
+            if let (Some(state), Some(time)) = (self.state().as_mut(), time) {
+                let segment = state
+                    .finished
+                    .map_or(segment, |(last, _)| last.max(segment));
+                state.finished = Some((segment, time));
+            }
             frame.set_pts(time);
             obj.allocate_output_frame(&mut frame, None)?;
             let buffer = frame.output_buffer_mut().ok_or(gst::FlowError::Error)?;

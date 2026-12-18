@@ -175,9 +175,11 @@ GRAY10_LE32 for 10-bit video.
   of the new one. Its timestamp is not valid in the new segment, so it gets the time of the latest
   picture of the new segment.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
-  timestamp of the unit. `extended-layer` and `embedded-layer` select one layer. The caps change
-  when the size changes. When a stream has no timestamps and the first layer is not in each unit,
-  the pictures of this layer can have a time that is too early.
+  timestamp of the unit. A layer can show a later unit before another layer shows a held picture.
+  The buffer of that picture then has an earlier time than the buffer before it. `extended-layer`
+  and `embedded-layer` select one layer. The caps change when the size changes. When a stream has
+  no timestamps and the first layer is not in each unit, this layer can get times that are too
+  early.
 - After a damaged unit the decoder posts a warning, continues at the next random access point and
   asks for a keyframe. The units that it has in work at that time are lost. Until the next picture,
   only the first unit that fails counts as an error for `max-errors`.

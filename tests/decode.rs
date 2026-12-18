@@ -345,6 +345,31 @@ fn a_damaged_unit_gives_a_warning_and_decoding_continues() {
 }
 
 #[test]
+fn the_times_continue_after_a_damaged_unit() {
+    let units = units("syn-2seq-crop-intra-64x64.obu");
+    let mut damaged = units[0].clone();
+    let end = damaged.len() - 1;
+    damaged[end / 2..end].fill(0xff);
+    // Units without timestamps, and a record with one timestamp on its first unit.
+    for start in [None, Some(FRAME * 25)] {
+        let mut harness = decoder(1);
+        let inputs = [&units[0], &units[1], &damaged, &units[0], &units[1]];
+        for (index, unit) in inputs.into_iter().enumerate() {
+            let mut input = buffer(unit);
+            input
+                .get_mut()
+                .unwrap()
+                .set_pts(start.filter(|_| index == 0));
+            harness.push(input).unwrap();
+        }
+        harness.push_event(gst::event::Eos::new());
+        let times: Vec<_> = pull_all(&mut harness).iter().map(|b| b.pts()).collect();
+        let start = start.unwrap_or_default();
+        assert_eq!(times, [0, 1, 2, 3].map(|index| Some(start + FRAME * index)));
+    }
+}
+
+#[test]
 fn damage_after_a_picture_gives_one_keyframe_request() {
     // The first layer of the unit is complete before the damage in the last one. The pictures
     // are the ones before the complete stream starts again.
@@ -567,6 +592,39 @@ fn a_new_segment_starts_new_timestamps() {
             .collect();
         assert_eq!(times, expected, "{name}");
     }
+
+    // A held picture comes after the pictures of two new segments.
+    let units = common::units("syn-msdo-two-streams-10bit.obu");
+    let mut harness = decoder(1);
+    harness.push(timed_buffer(&units[0], 125)).unwrap();
+    harness.push(timed_buffer(&units[1], 126)).unwrap();
+    harness.push_event(segment(FRAME * 25));
+    harness.push(timed_buffer(&units[2], 25)).unwrap();
+    harness.push_event(segment(FRAME * 2));
+    harness.push(timed_buffer(&units[3], 2)).unwrap();
+    let output = pull_all(&mut harness);
+    let times: Vec<_> = output.iter().map(|b| b.pts().unwrap() / FRAME).collect();
+    assert_eq!(times, [125, 125, 25, 25, 2, 2, 2, 2]);
+
+    // The new segment starts with a unit that has no timestamp and no duration.
+    let mut harness = common::harness("splotdec threads=4 frame-delay=1", UNITS);
+    for (unit, pts) in [(&units[0], Some(125)), (&units[1], Some(126))] {
+        let mut input = buffer(unit);
+        input
+            .get_mut()
+            .unwrap()
+            .set_pts(pts.map(|index| FRAME * index));
+        harness.push(input).unwrap();
+    }
+    harness.push_event(segment(FRAME * 25));
+    harness.push(buffer(&units[0])).unwrap();
+    harness.push_event(gst::event::Eos::new());
+    let output = pull_all(&mut harness);
+    let times: Vec<_> = output.iter().map(|b| b.pts().map(|t| t / FRAME)).collect();
+    assert_eq!(
+        times,
+        [Some(125), Some(125), Some(126), None, Some(25), None]
+    );
 }
 
 #[test]
@@ -609,26 +667,27 @@ fn all_layers_have_the_time_of_their_unit() {
     assert!(output.iter().all(|buffer| buffer.pts() == Some(FRAME * 3)));
 }
 
+/// `unit` without the OBUs of `layer`, which is in the second byte of the OBU header.
+fn without(layer: u8, unit: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut rest = unit;
+    while let [first, second, ..] = *rest {
+        let (prefix, length) = match first {
+            128.. => (2, usize::from(first & 127) | usize::from(second) << 7),
+            _ => (1, usize::from(first)),
+        };
+        let (obu, next) = rest.split_at(prefix + length);
+        if obu[prefix] >> 7 == 0 || obu[prefix + 1] & 31 != layer {
+            output.extend_from_slice(obu);
+        }
+        rest = next;
+    }
+    output
+}
+
 #[test]
 fn a_layer_that_returns_has_the_time_of_the_other_one() {
     let complete = units("syn-msdo-two-streams-10bit.obu");
-    // The layer is in the second byte of the OBU header.
-    let without = |layer: u8, unit: &[u8]| {
-        let mut output = Vec::new();
-        let mut rest = unit;
-        while let [first, second, ..] = *rest {
-            let (prefix, length) = match first {
-                128.. => (2, usize::from(first & 127) | usize::from(second) << 7),
-                _ => (1, usize::from(first)),
-            };
-            let (obu, next) = rest.split_at(prefix + length);
-            if obu[prefix] >> 7 == 0 || obu[prefix + 1] & 31 != layer {
-                output.extend_from_slice(obu);
-            }
-            rest = next;
-        }
-        output
-    };
     // The place of each unit of the stream in display order.
     let places = [0, 3, 1, 2, 4];
     // The decoder shows layer 2 first. Its first time after the gap is too early.
@@ -693,6 +752,46 @@ fn a_layer_that_returns_has_the_time_of_the_other_one() {
         let output = pull_all(&mut harness);
         let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
         assert_eq!(times.collect::<Vec<_>>(), expected, "timed: {is_timed}");
+    }
+}
+
+#[test]
+fn a_held_picture_of_one_layer_has_the_time_of_its_unit() {
+    let complete = units("syn-msdo-two-streams-10bit.obu");
+    let [first, second, ..] = &complete[..] else {
+        unreachable!()
+    };
+    for (units, is_timed, expected) in [
+        // The second layer shows a unit after the first layer showed the next one.
+        (
+            vec![
+                first.clone(),
+                without(9, first),
+                second.clone(),
+                first.clone(),
+            ],
+            false,
+            &[0, 0, 1, 2, 3, 2, 3][..],
+        ),
+        // A held picture of the second layer comes after a later picture of the first layer.
+        (
+            vec![first.clone(), without(2, second), first.clone()],
+            true,
+            &[0, 0, 2, 1, 2],
+        ),
+    ] {
+        let mut harness = decoder(1);
+        for (index, unit) in (0..).zip(&units) {
+            let input = if is_timed {
+                timed_buffer(unit, index)
+            } else {
+                buffer(unit)
+            };
+            harness.push(input).unwrap();
+        }
+        let output = pull_all(&mut harness);
+        let times: Vec<_> = output.iter().map(|b| b.pts().unwrap() / FRAME).collect();
+        assert_eq!(times, expected, "timed: {is_timed}");
     }
 }
 
