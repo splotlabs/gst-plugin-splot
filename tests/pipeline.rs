@@ -369,20 +369,26 @@ fn hidden_pictures_of_a_file_get_regular_timestamps() {
 
 #[test]
 fn automatic_playback_uses_each_element_once() {
-    let raw = temporary("automatic.av2");
-    let units = std::fs::read(path("syn-2seq-crop-intra-64x64.obu")).unwrap();
-    std::fs::write(&raw, units.repeat(10)).unwrap();
-    let ivf = path("syn-tip-422-optflow-10bit-132x100-q160.ivf");
-    for (location, expected) in [
-        (&raw, &["splotparse", "splotdec"][..]),
-        (&ivf, &["splotivfparse", "splotparse", "splotdec"]),
+    let raw = ["splotparse", "splotdec"];
+    let ivf = ["splotivfparse", "splotparse", "splotdec"];
+    for (name, expected) in [
+        ("syn-2seq-crop-intra-64x64.obu", &raw[..]),
+        ("syn-crop-intra-64x64-q80.ivf", &ivf[..]),
     ] {
-        // This test does not need the end of the stream, so it uses decodebin3 on all versions.
         for element in ["decodebin", "decodebin3"] {
             let pipeline = launch(&format!(
                 "{} ! {element} ! appsink name=sink sync=false",
-                filesrc(location)
+                filesrc(&path(name))
             ));
+            // The first picture comes without the end of the stream, which decodebin3 can lose.
+            pipeline.connect_deep_element_added(|_, _, element| {
+                if element
+                    .factory()
+                    .is_some_and(|factory| factory.name() == "splotdec")
+                {
+                    element.set_property("frame-delay", 1u32);
+                }
+            });
             common::play(&pipeline);
             common::sample(&pipeline, &appsink(&pipeline, "sink"));
             let mut found: Vec<_> = pipeline
@@ -395,10 +401,9 @@ fn automatic_playback_uses_each_element_once() {
             let mut expected = expected.to_vec();
             expected.sort_unstable();
             found.sort_unstable();
-            assert_eq!(found, expected, "{}, {element}", location.display());
+            assert_eq!(found, expected, "{name}, {element}");
         }
     }
-    std::fs::remove_dir_all(raw.parent().unwrap()).unwrap();
 }
 
 #[test]
