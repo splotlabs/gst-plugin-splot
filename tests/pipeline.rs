@@ -367,7 +367,10 @@ fn hidden_pictures_of_a_file_get_regular_timestamps() {
 fn automatic_playback_uses_each_element_once() {
     let raw = ["splotparse", "splotdec"];
     let ivf = ["splotivfparse", "splotparse", "splotdec"];
-    for (name, expected) in [(FIXTURES[0], &raw[..]), (FIXTURES[4], &ivf[..])] {
+    for (name, expected) in [
+        ("syn-2seq-crop-intra-64x64.obu", &raw[..]),
+        ("syn-crop-intra-64x64-q80.ivf", &ivf[..]),
+    ] {
         for element in ["decodebin", "decodebin3"] {
             let pipeline = launch(&format!(
                 "{} ! {element} ! appsink name=sink sync=false",

@@ -346,27 +346,64 @@ fn a_damaged_unit_gives_a_warning_and_decoding_continues() {
 
 #[test]
 fn damage_after_a_picture_gives_one_keyframe_request() {
-    let mut units = units("syn-msdo-two-streams-10bit.obu");
-    let complete = units.clone();
-    // The first layer is complete before the damage in the second one.
-    *units[0].last_mut().unwrap() ^= 0xff;
-    let mut harness = decoder(1);
-    let mut requests = Vec::new();
-    for (index, unit) in (0..).zip(units.iter().chain(&complete)) {
-        let mut input = timed_buffer(unit, index);
-        if index % 5 != 0 {
-            let input = input.get_mut().unwrap();
-            input.set_flags(gst::BufferFlags::DELTA_UNIT);
+    // The first layer of the unit is complete before the damage in the last one. The pictures
+    // are the ones before the complete stream starts again.
+    for (name, damaged, bytes, requested, pictures) in [
+        ("syn-msdo-two-streams-10bit.obu", 0, 1, 1, 1),
+        // The next unit is a random access point of the first layer only, and the decoder
+        // continues with that layer.
+        ("syn-xlayer-independent-reset-8bit.obu", 1, 20, 2, 5),
+    ] {
+        let complete = units(name);
+        let mut units = complete.clone();
+        let end = units[damaged].len();
+        for byte in &mut units[damaged][end - bytes..] {
+            *byte ^= 0xff;
         }
-        harness.push(input).unwrap();
-        while let Some(event) = harness.try_pull_upstream_event() {
-            if gst_video::ForceKeyUnitEvent::is(&event) {
-                requests.push(index);
+        let units: Vec<_> = units.into_iter().chain(complete.clone()).collect();
+        let mut parser = harness("splotparse", UNITS);
+        for unit in &units {
+            parser.push(buffer(unit)).unwrap();
+        }
+        let flags = pull_all(&mut parser)
+            .into_iter()
+            .map(|parsed| parsed.flags());
+        let mut harness = decoder(1);
+        let mut requests = Vec::new();
+        for ((index, unit), flags) in (0..).zip(&units).zip(flags) {
+            let mut input = timed_buffer(unit, index);
+            input
+                .get_mut()
+                .unwrap()
+                .set_flags(flags & gst::BufferFlags::DELTA_UNIT);
+            harness.push(input).unwrap();
+            while let Some(event) = harness.try_pull_upstream_event() {
+                if gst_video::ForceKeyUnitEvent::is(&event) {
+                    requests.push(index);
+                }
             }
         }
+        assert_eq!(requests, [requested], "{name}");
+        let output = pull_all(&mut harness).len();
+        assert_eq!(output, pictures + reference(&complete).len(), "{name}");
     }
-    assert_eq!(requests, [1]);
-    assert_eq!(pull_all(&mut harness).len(), 1 + reference(&complete).len());
+}
+
+#[test]
+fn the_units_up_to_a_random_access_point_count_as_one_error() {
+    // Without DELTA_UNIT flags, each unit gets to the decoder, and only the first one is a random
+    // access point. GStreamer 1.20 stops after 10 errors.
+    let mut units = units("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    let end = units[1].len();
+    for byte in &mut units[1][end / 2..] {
+        *byte ^= 0xff;
+    }
+    let caps = format!("{UNITS},framerate=25/1");
+    let mut harness = harness("splotdec threads=4 frame-delay=1 max-errors=1", &caps);
+    for (index, unit) in (0..).zip(&units) {
+        let result = harness.push(timed_buffer(unit, index));
+        assert_eq!(result, Ok(gst::FlowSuccess::Ok), "unit {index}");
+    }
 }
 
 #[test]
@@ -476,18 +513,34 @@ fn a_new_segment_starts_new_timestamps() {
         assert_eq!(times, expected, "frame delay {frame_delay}");
     }
 
-    // The decoder holds the picture of the first segment, which has no timestamp.
-    let mut harness = decoder(3);
-    harness.push_event(segment(FRAME * 10));
-    harness.push(buffer(&units[0])).unwrap();
-    harness.push_event(segment(FRAME * 50));
-    for unit in &units {
-        harness.push(buffer(unit)).unwrap();
+    // The decoder holds the picture of the first segment, which has no timestamp. The second
+    // layer of a unit has no frame of the base class, which could give the time.
+    for (name, layers) in [
+        ("syn-frame-sef-families-64x64.ivf", 1),
+        ("syn-msdo-two-streams-10bit.obu", 2),
+    ] {
+        let units = common::units(name);
+        let mut harness = decoder(3);
+        harness.push_event(segment(FRAME * 10));
+        harness.push(buffer(&units[0])).unwrap();
+        harness.push_event(segment(FRAME * 50));
+        for unit in &units {
+            harness.push(buffer(unit)).unwrap();
+        }
+        harness.push_event(gst::event::Eos::new());
+        let output = pull_all(&mut harness);
+        let mut times: Vec<_> = output
+            .iter()
+            .map(|buffer| buffer.pts().unwrap() / FRAME)
+            .collect();
+        // The decoder shows the layers in turns of several units.
+        times.sort_unstable();
+        let shown = std::iter::once(10).chain(50..).take(units.len() + 1);
+        let expected: Vec<_> = shown
+            .flat_map(|time| [time; 2].into_iter().take(layers))
+            .collect();
+        assert_eq!(times, expected, "{name}");
     }
-    harness.push_event(gst::event::Eos::new());
-    let output = pull_all(&mut harness);
-    let times: Vec<_> = output.iter().map(|buffer| buffer.pts()).collect();
-    assert_eq!(times, [10, 50, 51, 52, 53].map(|index| Some(FRAME * index)));
 }
 
 #[test]
@@ -591,12 +644,12 @@ fn a_layer_that_returns_has_the_time_of_the_other_one() {
     let output = pull_all(&mut harness);
     let times = output.iter().map(|buffer| buffer.pts().unwrap() / FRAME);
     let times: Vec<_> = times.collect();
-    assert_eq!(times, [200, 200, 203, 0, 203, 0, 1, 1, 2, 3, 2, 3, 4, 4]);
+    assert_eq!(times, [200, 200, 203, 0, 0, 0, 1, 1, 2, 3, 2, 3, 4, 4]);
 
     // The picture of the second unit comes between the ones of the second segment.
     for (is_timed, expected) in [
-        (true, [200, 200, 1, 1, 2, 3, 2, 3, 4, 4]),
-        (false, [0, 0, 0, 0, 1, 2, 1, 2, 3, 3]),
+        (true, [200, 200, 1, 1, 2, 2, 2, 2, 4, 4]),
+        (false, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2]),
     ] {
         let mut harness = decoder(1);
         for (index, (unit, place)) in complete.iter().zip(places).enumerate() {
@@ -802,10 +855,13 @@ fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
         let held = start();
         if is_flush {
             let pad = source.static_pad("src").unwrap();
-            pad.push_event(gst::event::FlushStart::new());
-            pad.push_event(gst::event::FlushStop::new(true));
+            common::within("the flush", move || {
+                pad.push_event(gst::event::FlushStart::new());
+                pad.push_event(gst::event::FlushStop::new(true));
+            });
         } else {
-            pipeline.set_state(gst::State::Null).unwrap();
+            let pipeline = pipeline.clone();
+            common::within("the stop", move || pipeline.set_state(gst::State::Null)).unwrap();
         }
         for (sample, (_, picture)) in held.iter().zip(&expected) {
             assert!(sample_shown(sample) == *picture);
@@ -823,8 +879,11 @@ fn held_pictures_delay_decoding_and_do_not_block_a_flush_or_a_stop() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let pad = source.static_pad("src").unwrap();
-            pad.push_event(gst::event::FlushStop::new(true));
-            pipeline.set_state(gst::State::Null).unwrap();
+            common::within("the end of the flush", move || {
+                pad.push_event(gst::event::FlushStop::new(true));
+            });
+            let pipeline = pipeline.clone();
+            common::within("the stop", move || pipeline.set_state(gst::State::Null)).unwrap();
         }
     }
 }

@@ -17,12 +17,13 @@ pub const UNITS: &str = "video/x-av2,stream-format=annexb,alignment=tu";
 pub const BYTE_STREAM: &str = "video/x-av2,stream-format=annexb,alignment=none";
 
 /// Raw streams with one and with two layers, and IVF files with hidden, shown-again and
-/// reordered pictures.
-pub const FIXTURES: [&str; 11] = [
+/// reordered pictures. In the last raw stream, one layer starts again in the third unit.
+pub const FIXTURES: [&str; 12] = [
     "syn-2seq-crop-intra-64x64.obu",
     "syn-mlayer2-crossref-8bit.obu",
     "syn-mlayer2-derived-sef-8bit.obu",
     "syn-msdo-two-streams-10bit.obu",
+    "syn-xlayer-independent-reset-8bit.obu",
     "syn-crop-intra-64x64-q80.ivf",
     "syn-frame-olk-leading-ra-64x64.ivf",
     "syn-frame-sef-families-64x64.ivf",
@@ -130,6 +131,17 @@ pub fn play(pipeline: &gst::Pipeline) {
 ///
 /// # Panics
 /// Panics with the error of an element when no sample comes for a minute.
+/// The result of `call`, which must end in 60 s. A test that holds buffers of a pool releases
+/// them when it fails, so the call can end then.
+pub fn within<T: Send + 'static>(what: &str, call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(call()));
+    let limit = std::time::Duration::from_secs(60);
+    receiver
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| panic!("{what} does not end"))
+}
+
 pub fn sample(pipeline: &gst::Pipeline, sink: &gst_app::AppSink) -> gst::Sample {
     let sample = sink.try_pull_sample(60 * gst::ClockTime::SECOND);
     sample.unwrap_or_else(|| panic!("no sample: {:?}", error(pipeline)))

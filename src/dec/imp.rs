@@ -76,6 +76,8 @@ struct State {
     latency: gst::ClockTime,
     /// The decoder had an error and showed no picture after it.
     has_failed: bool,
+    /// The unit that failed had no frame, so the next unit asks for a keyframe.
+    is_sync_due: bool,
 }
 
 /// The properties of a picture that need a negotiation when they change.
@@ -101,8 +103,10 @@ pub struct SplotDec {
 #[derive(Default)]
 struct OutputPool {
     pool: Option<gst::BufferPool>,
-    /// A flush or a stop ends this wait.
+    /// A flush ends this wait.
     is_flushing: bool,
+    /// A stop ends this wait, also when a flush ends during the stop.
+    is_stopping: bool,
 }
 
 #[glib::object_subclass]
@@ -230,7 +234,7 @@ impl ElementImpl for SplotDec {
         transition: gst::StateChange,
     ) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
         if transition == gst::StateChange::PausedToReady {
-            self.set_pool_flushing(true);
+            self.set_pool_flushing(|output| output.is_stopping = true);
         }
         self.parent_change_state(transition)
     }
@@ -258,7 +262,7 @@ impl VideoDecoderImpl for SplotDec {
             previous.set_flushing(false);
         }
         if let Some(pool) = &output.pool {
-            pool.set_flushing(output.is_flushing);
+            pool.set_flushing(output.is_flushing || output.is_stopping);
         }
         Ok(())
     }
@@ -316,17 +320,36 @@ impl VideoDecoderImpl for SplotDec {
             output: None,
             latency: gst::ClockTime::ZERO,
             has_failed: false,
+            is_sync_due: false,
         });
         Ok(())
     }
 
     fn handle_frame(&self, frame: VideoCodecFrame) -> Result<gst::FlowSuccess, gst::FlowError> {
+        let obj = self.obj();
+        let is_sync_due =
+            (self.state().as_mut()).is_some_and(|state| std::mem::take(&mut state.is_sync_due));
+        if is_sync_due {
+            use gst_video::VideoDecoderRequestSyncPointFlags as Request;
+            // The base class discards the next units up to a random access point, as it does
+            // after a request with the frame of the failed unit.
+            if frame
+                .flags()
+                .contains(gst_video::VideoCodecFrameFlags::SYNC_POINT)
+            {
+                obj.request_sync_point(&frame, Request::empty());
+            } else {
+                obj.request_sync_point(&frame, Request::DISCARD_INPUT);
+                obj.release_frame(frame);
+                return Ok(gst::FlowSuccess::Ok);
+            }
+        }
         let number = frame.system_frame_number();
         // Only the first unit of a container record has the timestamp of the record.
         let pts = frame.pts().or(frame.dts());
         let has_pts = pts.is_some();
         let pts = pts.or_else(|| self.state().as_ref()?.newest?.1);
-        let input = self.obj().input_segment();
+        let input = obj.input_segment();
         let start = || input.downcast_ref::<gst::ClockTime>()?.start();
         let segment = self.state().as_ref().map_or(0, |state| state.segment);
         let flags = u64::from(has_pts) | u64::from(pts.is_none()) << 1;
@@ -390,8 +413,12 @@ impl VideoDecoderImpl for SplotDec {
 
     fn sink_event(&self, event: gst::Event) -> bool {
         match event.type_() {
-            gst::EventType::FlushStart => self.set_pool_flushing(true),
-            gst::EventType::FlushStop => self.set_pool_flushing(false),
+            gst::EventType::FlushStart => {
+                self.set_pool_flushing(|output| output.is_flushing = true);
+            }
+            gst::EventType::FlushStop => {
+                self.set_pool_flushing(|output| output.is_flushing = false);
+            }
             _ => {}
         }
         if event.type_() == gst::EventType::Segment
@@ -449,11 +476,16 @@ impl State {
         let unit = unit_number(picture);
         let identity = picture.provenance().display.user_data;
         let (has_pts, is_start) = (identity & 1 == 1, identity & 2 == 2);
+        let segment = u32::try_from(identity >> 34).unwrap_or(u32::MAX);
+        // The timestamp of an older segment is not valid in the new one.
+        let newer = self.shown.iter().filter(|shown| shown.segment > segment);
+        if let Some(time) = newer.map(|shown| shown.time).max() {
+            return Some(time);
+        }
         if is_start {
             // Without a duration, all pictures would have the time of the start.
             duration?;
         }
-        let segment = u32::try_from(identity >> 34).unwrap_or(u32::MAX);
         // The other layers can still have pictures from before the segment.
         self.shown
             .retain(|shown| shown.layer != layer || shown.segment >= segment);
@@ -473,13 +505,6 @@ impl State {
         let last = &mut self.shown[index];
         if last.unit != unit {
             last.unit = unit;
-            // The timestamp of an older segment is not valid in the new one.
-            let is_late = segment < last.segment;
-            let (pts, has_pts) = if is_late {
-                (last.pts, false)
-            } else {
-                (pts, has_pts)
-            };
             let is_repeated = has_pts && last.has_pts && pts == last.pts;
             last.has_pts = has_pts;
             last.time = if pts > last.pts || is_repeated {
@@ -491,9 +516,9 @@ impl State {
             };
             last.duration = duration;
         }
-        // A layer that was not in the units before this one has an earlier time or segment.
+        // A layer that was not in the units before this one has an earlier time.
         let layers = self.shown.iter().filter(|shown| shown.unit == unit);
-        let (_, time) = layers.map(|shown| (shown.segment, shown.time)).max()?;
+        let time = layers.map(|shown| shown.time).max()?;
         for shown in self.shown.iter_mut().filter(|shown| shown.unit == unit) {
             shown.time = time;
         }
@@ -568,11 +593,11 @@ impl SplotDec {
         self.output.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_pool_flushing(&self, is_flushing: bool) {
+    fn set_pool_flushing(&self, change: impl FnOnce(&mut OutputPool)) {
         let mut output = self.output();
-        output.is_flushing = is_flushing;
+        change(&mut output);
         if let Some(pool) = &output.pool {
-            pool.set_flushing(is_flushing);
+            pool.set_flushing(output.is_flushing || output.is_stopping);
         }
     }
 
@@ -655,16 +680,22 @@ impl SplotDec {
             ),
             None => (None, true),
         };
-        // A unit that showed a picture before the error has no frame. The next unit fails then.
-        if let Some(frame) = newest.and_then(|(number, _)| obj.frame(number.cast_signed())) {
-            obj.request_sync_point(
+        match newest.and_then(|(number, _)| obj.frame(number.cast_signed())) {
+            Some(frame) => obj.request_sync_point(
                 &frame,
                 gst_video::VideoDecoderRequestSyncPointFlags::DISCARD_INPUT,
-            );
+            ),
+            // A unit that showed a picture before the error has no frame.
+            None => {
+                if let Some(state) = self.state().as_mut() {
+                    state.is_sync_due = true;
+                }
+            }
         }
         self.reset_decoder();
         self.release_frames(|_| true);
-        // Each unit up to the next random access point can fail for the same reason.
+        // Each unit up to the next random access point can fail for the same reason, so only the
+        // first error counts.
         if is_first {
             gst::element_imp_warning!(
                 self,
@@ -675,7 +706,7 @@ impl SplotDec {
         }
         flow.and(gst_video::video_decoder_error!(
             obj,
-            1,
+            i32::from(is_first),
             gst::StreamError::Decode,
             ("Cannot decode the AV2 stream."),
             ["{error}"]

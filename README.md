@@ -172,14 +172,15 @@ GRAY10_LE32 for 10-bit video.
   units with one timestamp, and only the first unit has it. The decoder then adds the duration of
   one picture for each later unit.
 - When a new segment starts without a flush, a picture of the old segment can come after a picture
-  of the new one. Its timestamp is not valid in the new segment, so it follows the picture before
-  it.
+  of the new one. Its timestamp is not valid in the new segment, so it gets the time of the latest
+  picture of the new segment.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
   timestamp of the unit. `extended-layer` and `embedded-layer` select one layer. The caps change
   when the size changes. When a stream has no timestamps and the first layer is not in each unit,
   the pictures of this layer can have a time that is too early.
 - After a damaged unit the decoder posts a warning, continues at the next random access point and
-  asks for a keyframe. The units that it has in work at that time are lost.
+  asks for a keyframe. The units that it has in work at that time are lost. Until the next picture,
+  only the first unit that fails counts as an error for `max-errors`.
 - The decoder copies each picture into a buffer of the next element. This also applies when that
   element keeps the buffer after the decoder stops.
 - The caps do not contain HDR metadata or the scan type.
