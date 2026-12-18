@@ -40,6 +40,16 @@ fn packets(samples: &[gst::Sample]) -> Vec<(Option<gst::ClockTime>, Vec<u8>)> {
         .collect()
 }
 
+/// The automatic elements that play a file to its end.
+fn players() -> Vec<&'static str> {
+    let mut players = vec!["decodebin"];
+    // Before 1.26, decodebin3 can lose the end of a stream.
+    if gst::version() >= (1, 26, 0, 0) {
+        players.push("decodebin3");
+    }
+    players
+}
+
 /// A path in a directory that only this test uses.
 fn temporary(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("gstsplot-{}-{name}", std::process::id()));
@@ -218,13 +228,12 @@ fn a_raw_file_plays_with_explicit_and_automatic_elements() {
 
     let input: Vec<_> = collect(&source).iter().map(sample_shown).collect();
     let file = filesrc(&location);
-    for elements in [
+    let direct = [
         "splotparse ! splotdec",
         "splotparse ! queue ! splotdec frame-delay=1",
         "parsebin ! splotdec",
-        "decodebin",
-        "decodebin3",
-    ] {
+    ];
+    for elements in direct.into_iter().chain(players()) {
         let output = collect(&format!("{file} ! {elements}"));
         let output: Vec<_> = output.iter().map(sample_shown).collect();
         assert!(output == input, "{elements}: {} pictures", output.len());
@@ -320,12 +329,7 @@ fn files_play_as_in_the_rust_decoder() {
             .map(|(_, shown)| shown)
             .collect();
         let direct = format!("{parser} ! splotdec");
-        let mut players = vec![&*direct, "decodebin"];
-        // Before 1.26, decodebin3 can lose the end of a stream that is shorter than its queue.
-        if gst::version() >= (1, 26, 0, 0) {
-            players.push("decodebin3");
-        }
-        for elements in players {
+        for elements in [&*direct].into_iter().chain(players()) {
             let output = collect(&format!("{file} ! {elements}"));
             let output: Vec<_> = output.iter().map(sample_shown).collect();
             assert!(
@@ -365,19 +369,22 @@ fn hidden_pictures_of_a_file_get_regular_timestamps() {
 
 #[test]
 fn automatic_playback_uses_each_element_once() {
-    let raw = ["splotparse", "splotdec"];
-    let ivf = ["splotivfparse", "splotparse", "splotdec"];
-    for (name, expected) in [
-        ("syn-2seq-crop-intra-64x64.obu", &raw[..]),
-        ("syn-crop-intra-64x64-q80.ivf", &ivf[..]),
+    let raw = temporary("automatic.av2");
+    let units = std::fs::read(path("syn-2seq-crop-intra-64x64.obu")).unwrap();
+    std::fs::write(&raw, units.repeat(10)).unwrap();
+    let ivf = path("syn-tip-422-optflow-10bit-132x100-q160.ivf");
+    for (location, expected) in [
+        (&raw, &["splotparse", "splotdec"][..]),
+        (&ivf, &["splotivfparse", "splotparse", "splotdec"]),
     ] {
+        // This test does not need the end of the stream, so it uses decodebin3 on all versions.
         for element in ["decodebin", "decodebin3"] {
             let pipeline = launch(&format!(
                 "{} ! {element} ! appsink name=sink sync=false",
-                filesrc(&path(name))
+                filesrc(location)
             ));
             common::play(&pipeline);
-            samples(&pipeline, &appsink(&pipeline, "sink"));
+            common::sample(&pipeline, &appsink(&pipeline, "sink"));
             let mut found: Vec<_> = pipeline
                 .iterate_recurse()
                 .into_iter()
@@ -388,9 +395,10 @@ fn automatic_playback_uses_each_element_once() {
             let mut expected = expected.to_vec();
             expected.sort_unstable();
             found.sort_unstable();
-            assert_eq!(found, expected, "{name}, {element}");
+            assert_eq!(found, expected, "{}, {element}", location.display());
         }
     }
+    std::fs::remove_dir_all(raw.parent().unwrap()).unwrap();
 }
 
 #[test]

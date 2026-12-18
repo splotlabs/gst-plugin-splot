@@ -688,6 +688,16 @@ fn an_own_timestamp_can_repeat_the_start_of_the_segment() {
             vec![(both, None, frame), (first, None, None), (both, None, None)],
             vec![Some(0), Some(0), Some(1), None, None],
         ),
+        // The second unit has the time of the third one, but another layer.
+        (
+            "",
+            vec![
+                (both, None, frame),
+                (second, None, None),
+                (first, None, None),
+            ],
+            vec![Some(0), Some(0), Some(1), None],
+        ),
         (
             ",framerate=25/1",
             vec![

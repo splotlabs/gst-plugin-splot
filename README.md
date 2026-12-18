@@ -115,8 +115,8 @@ gst-launch-1.0 filesrc location=test.av2 ! decodebin ! videoconvert ! autovideos
 gst-discoverer-1.0 -v test.av2
 ```
 
-Before GStreamer 1.26, `decodebin3` can lose the end of a file with few units, and the pipeline
-then does not stop. `decodebin` does not have this defect.
+Before GStreamer 1.26, `decodebin3` can lose the end of a file, and the pipeline then does not
+stop. `decodebin` does not have this defect.
 
 For an IVF file, `gst-discoverer-1.0` shows `video/x-av2-ivf` as a video stream of size 0, and the
 AV2 stream in it with the correct properties.
