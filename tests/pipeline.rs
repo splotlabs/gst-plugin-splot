@@ -15,7 +15,7 @@ use common::{
 };
 use gst::prelude::*;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SOURCE: &str = "video/x-raw,format=I420,width=640,height=360,framerate=30/1";
 const LOSSLESS: &str = "splotenc preset=10 rate-control=constant-qp qp=0";
@@ -242,6 +242,22 @@ fn a_raw_file_plays_with_explicit_and_automatic_elements() {
 }
 
 #[test]
+fn the_caps_after_a_file_give_the_frame_rate() {
+    let file = filesrc(&path("syn-mlayer2-crossref-8bit.obu"));
+    for queue in ["", "! queue"] {
+        let samples = collect(&format!(
+            "{file} ! {BYTE_STREAM},framerate=25/1 {queue} ! splotparse ! splotdec"
+        ));
+        let times: Vec<_> = samples
+            .iter()
+            .map(|sample| sample.buffer().unwrap().pts().unwrap().mseconds())
+            .collect();
+        // Each unit shows a picture of two layers.
+        assert_eq!(times, [0, 0, 40, 40, 80, 80], "{queue}");
+    }
+}
+
+#[test]
 fn fragments_from_an_application_decode_through_a_small_queue() {
     let queue = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0";
     for name in &FIXTURES[..4] {
@@ -465,9 +481,8 @@ fn a_pipeline_stops_while_the_sink_is_blocked() {
             assert_eq!(sample.buffer().unwrap().pts(), Some(gst::ClockTime::ZERO));
             // The sink keeps one buffer, so all elements before it become blocked.
             std::thread::sleep(Duration::from_millis(300));
-            let start = Instant::now();
-            pipeline.set_state(gst::State::Null).unwrap();
-            assert!(start.elapsed() < Duration::from_secs(10), "{elements}");
+            let stopped = pipeline.clone();
+            common::within(elements, move || stopped.set_state(gst::State::Null)).unwrap();
         }
     }
 }

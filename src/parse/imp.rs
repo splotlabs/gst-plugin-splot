@@ -30,7 +30,7 @@ struct State {
     aligned: bool,
     /// Whether upstream gives segments in time. Then it also handles the seeks.
     is_timed: bool,
-    /// The fields of the sink caps, which describe the stream where its own syntax does not.
+    /// The fields of the caps from upstream, which describe the stream where its syntax does not.
     upstream: Option<gst::Structure>,
     /// The layers with a frame since the last random access point.
     layers: Vec<(ExtendedLayerId, EmbeddedLayerId)>,
@@ -104,6 +104,13 @@ impl BaseParseImpl for SplotParse {
         // Before GStreamer 1.28 the base class resets these values at each stop.
         parse.set_infer_ts(false);
         parse.set_pts_interpolation(false);
+        // In pull mode no event gives the caps, and the ranges of the base class have no alignment.
+        let sink = parse.sink_pad();
+        if sink.mode() == gst::PadMode::Pull {
+            let caps = sink.peer_query_caps(None);
+            let structure = caps.structure(0).filter(|_| caps.is_fixed());
+            self.state().upstream = structure.map(ToOwned::to_owned);
+        }
         Ok(())
     }
 

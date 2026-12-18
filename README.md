@@ -102,9 +102,10 @@ necessary:
 gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! splotenc ! splotdec ! fakesink
 ```
 
-Play an IVF file:
+Play an IVF file, here one of the test streams:
 
 ```bash
+cp tests/fixtures/syn-tip-422-optflow-10bit-132x100-q160.ivf test.ivf
 gst-launch-1.0 filesrc location=test.ivf ! splotivfparse ! splotparse ! splotdec ! videoconvert ! autovideosink
 ```
 
