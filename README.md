@@ -173,17 +173,18 @@ GRAY10_LE32 for 10-bit video.
   one picture for each later unit.
 - When a new segment starts without a flush, a picture of the old segment can come after a picture
   of the new one. Its timestamp is not valid in the new segment, so it gets the highest time that a
-  picture of the new segment has.
+  picture of the new segment has, or no timestamp when there is no such time.
 - A temporal unit can contain pictures of several layers. Each picture is one buffer with the
   timestamp of the unit. A layer can show a later unit before another layer shows a held picture.
   The buffer of that picture then has an earlier time than the buffer before it. `extended-layer`
-  and `embedded-layer` select one layer. The caps change when the size changes. When a stream has
-  no timestamps and the first layer is not in each unit, this layer can get times that are too
-  early.
+  and `embedded-layer` select one layer. The caps change when the size changes. When units have no
+  timestamps of their own, as the later units of an IVF record, and the first layer is not in each
+  unit, this layer can get times that are too early.
 - After a damaged unit the decoder posts a warning, continues at the next random access point and
   asks for a keyframe. The units that it has in work at that time are lost. Until the next picture,
-  only the first unit that fails counts as an error for `max-errors`. When the random access point is
-  a later unit of an IVF record, its picture has the timestamp of the record.
+  only the first unit that fails counts as an error for `max-errors`. The times do not count the lost
+  pictures. When the random access point is a later unit of an IVF record, its picture has the
+  timestamp of the record, or the time after the previous picture if that is later.
 - The decoder copies each picture into a buffer of the next element. This also applies when that
   element keeps the buffer after the decoder stops.
 - The caps do not contain HDR metadata or the scan type.

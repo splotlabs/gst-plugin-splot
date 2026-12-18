@@ -65,8 +65,11 @@ struct State {
     decoder: Decoder,
     /// The number of temporal units that the decoder works on at the same time.
     frame_delay: u32,
-    /// The latest unit, and its timestamp or the one of the latest unit that had one.
-    newest: Option<(u32, Option<gst::ClockTime>)>,
+    /// The latest timestamp at the sink pad. Only the first unit of a container record has the
+    /// timestamp of the record.
+    record: Option<gst::ClockTime>,
+    /// The latest unit.
+    newest: Option<u32>,
     /// The latest picture of each layer.
     shown: Vec<Shown>,
     /// The number of segments after the first one.
@@ -79,13 +82,12 @@ struct State {
     has_failed: bool,
     /// The unit that failed had no frame, so the next unit asks for a keyframe.
     is_sync_due: bool,
-    /// The element discards the units up to a random access point. The base class can do this
-    /// too, but then the timestamps of their records are lost.
-    is_waiting: bool,
     /// The unit and the time of the recently shown units.
     units: Vec<(u32, gst::ClockTime)>,
     /// The segment and the time of the latest picture that went to `finish_frame`.
     finished: Option<(u32, gst::ClockTime)>,
+    /// The latest segment that has a picture with a time, and the highest of its times.
+    highest: Option<(u32, gst::ClockTime)>,
 }
 
 /// The properties of a picture that need a negotiation when they change.
@@ -195,6 +197,19 @@ impl ObjectImpl for SplotDec {
         let obj = self.obj();
         obj.set_packetized(true);
         obj.set_needs_format(true);
+        // The base class can discard the first unit of a record, for example after an error. The
+        // later units of the record still need its timestamp.
+        let this = self.downgrade();
+        let probe = move |_: &gst::Pad, info: &mut gst::PadProbeInfo| {
+            if let Some(this) = this.upgrade()
+                && let Some(buffer) = info.buffer()
+                && let Some(state) = this.state().as_mut()
+            {
+                state.record = buffer.pts().or(buffer.dts()).or(state.record);
+            }
+            gst::PadProbeReturn::Ok
+        };
+        obj.sink_pad().add_probe(gst::PadProbeType::BUFFER, probe);
     }
 }
 
@@ -321,6 +336,7 @@ impl VideoDecoderImpl for SplotDec {
         *self.state() = Some(State {
             decoder,
             frame_delay: u32::try_from(frame_delay).unwrap_or(u32::MAX),
+            record: None,
             newest: None,
             shown: Vec::new(),
             segment: 0,
@@ -329,42 +345,39 @@ impl VideoDecoderImpl for SplotDec {
             latency: gst::ClockTime::ZERO,
             has_failed: false,
             is_sync_due: false,
-            is_waiting: false,
             units: Vec::new(),
             finished: None,
+            highest: None,
         });
         Ok(())
     }
 
     fn handle_frame(&self, frame: VideoCodecFrame) -> Result<gst::FlowSuccess, gst::FlowError> {
         let obj = self.obj();
+        let is_sync_due =
+            (self.state().as_mut()).is_some_and(|state| std::mem::take(&mut state.is_sync_due));
+        if is_sync_due {
+            use gst_video::VideoDecoderRequestSyncPointFlags as Request;
+            // The base class discards the next units up to a random access point, as it does
+            // after a request with the frame of the failed unit.
+            if frame
+                .flags()
+                .contains(gst_video::VideoCodecFrameFlags::SYNC_POINT)
+            {
+                obj.request_sync_point(&frame, Request::empty());
+            } else {
+                obj.request_sync_point(&frame, Request::DISCARD_INPUT);
+                obj.release_frame(frame);
+                return Ok(gst::FlowSuccess::Ok);
+            }
+        }
         let number = frame.system_frame_number();
-        let is_sync_point = frame
-            .flags()
-            .contains(gst_video::VideoCodecFrameFlags::SYNC_POINT);
-        // Only the first unit of a container record has the timestamp of the record.
         let pts = frame.pts().or(frame.dts());
         let has_pts = pts.is_some();
-        let (pts, segment, is_sync_due, is_waiting) = match self.state().as_mut() {
-            Some(state) => {
-                let pts = pts.or_else(|| state.newest?.1);
-                state.newest = Some((number, pts));
-                state.is_waiting &= !is_sync_point;
-                let is_sync_due = std::mem::take(&mut state.is_sync_due);
-                (pts, state.segment, is_sync_due, state.is_waiting)
-            }
-            None => return Err(gst::FlowError::NotNegotiated),
-        };
-        if is_sync_due || is_waiting && obj.is_automatic_request_sync_points() {
-            let flags = gst_video::VideoDecoderRequestSyncPointFlags::empty();
-            obj.request_sync_point(&frame, flags);
-        }
-        if is_waiting {
-            obj.release_frame(frame);
-            return Ok(gst::FlowSuccess::Ok);
-        }
+        let pts = pts.or_else(|| self.state().as_ref()?.record);
         let input = obj.input_segment();
         let start = || input.downcast_ref::<gst::ClockTime>()?.start();
+        let segment = self.state().as_ref().map_or(0, |state| state.segment);
         let flags = u64::from(has_pts) | u64::from(pts.is_none()) << 1;
         let props = DataProps::default()
             .with_user_data(u64::from(segment) << 34 | u64::from(number) << 2 | flags)
@@ -381,6 +394,7 @@ impl VideoDecoderImpl for SplotDec {
             let result = {
                 let mut state = self.state();
                 let state = state.as_mut().ok_or(gst::FlowError::NotNegotiated)?;
+                state.newest = Some(number);
                 state.advance(&data, props, &mut is_sent)
             };
             match result {
@@ -434,7 +448,6 @@ impl VideoDecoderImpl for SplotDec {
                 if let Some(state) = self.state().as_mut() {
                     state.has_failed = false;
                     state.is_sync_due = false;
-                    state.is_waiting = false;
                 }
             }
             _ => {}
@@ -443,9 +456,7 @@ impl VideoDecoderImpl for SplotDec {
             && let Some(state) = self.state().as_mut()
         {
             state.segment = state.segment.wrapping_add(1);
-            if let Some((_, pts)) = &mut state.newest {
-                *pts = None;
-            }
+            state.record = None;
         }
         // No unit after these events refers to a unit before them.
         if matches!(
@@ -457,7 +468,6 @@ impl VideoDecoderImpl for SplotDec {
             }
             if let Some(state) = self.state().as_mut() {
                 state.is_sync_due = false;
-                state.is_waiting = false;
             }
         }
         self.parent_sink_event(event)
@@ -501,10 +511,12 @@ impl State {
         let (has_pts, is_start) = (identity & 1 == 1, identity & 2 == 2);
         let segment = u32::try_from(identity >> 34).unwrap_or(u32::MAX);
         // The timestamp of an older segment is not valid in the new one.
-        let newer = self.shown.iter().filter(|shown| shown.segment > segment);
-        if let Some((_, time)) = newer.map(|shown| (shown.segment, shown.time)).max() {
-            // Without a duration, all pictures would have the time of the start.
-            return (!is_start || duration.is_some()).then_some(time);
+        let latest = self.shown.iter().map(|shown| shown.segment).max();
+        if let Some(latest) = latest.filter(|latest| *latest > segment) {
+            return self
+                .highest
+                .filter(|highest| highest.0 == latest)
+                .map(|(_, time)| time);
         }
         // The other layers can still have pictures from before the segment.
         self.shown
@@ -523,6 +535,7 @@ impl State {
             self.shown.len() - 1
         });
         let last = &mut self.shown[index];
+        let previous_time = last.time;
         if last.unit != unit {
             last.unit = unit;
             let is_repeated = has_pts && last.has_pts && pts == last.pts;
@@ -549,13 +562,17 @@ impl State {
         for shown in self.shown.iter_mut().filter(|shown| shown.unit == unit) {
             shown.time = time;
         }
-        let newest = self.newest.map_or(unit, |(newest, _)| newest);
+        let newest = self.newest.unwrap_or(unit);
         let held = self.frame_delay + MAX_HELD_UNITS;
         self.units
             .retain(|known| known.0 != unit && newest.wrapping_sub(known.0) <= held);
         self.units.push((unit, time));
-        // Without a duration, all pictures would have the time of the start.
-        (!is_start || duration.is_some() || time > pts).then_some(time)
+        // Without timestamps and durations, all pictures would have the same time.
+        if is_start && duration.is_none() && time <= previous_time {
+            return None;
+        }
+        self.highest = self.highest.max(Some((segment, time)));
+        Some(time)
     }
 
     /// The format of `picture`. The stream has priority over the caps from upstream.
@@ -642,6 +659,7 @@ impl SplotDec {
     fn reset_decoder(&self) {
         if let Some(state) = self.state().as_mut() {
             state.decoder.flush();
+            state.record = None;
             state.newest = None;
             state.shown.clear();
             state.units.clear();
@@ -714,10 +732,10 @@ impl SplotDec {
             ),
             None => (None, true),
         };
-        match newest.and_then(|(number, _)| obj.frame(number.cast_signed())) {
+        match newest.and_then(|number| obj.frame(number.cast_signed())) {
             Some(frame) => obj.request_sync_point(
                 &frame,
-                gst_video::VideoDecoderRequestSyncPointFlags::empty(),
+                gst_video::VideoDecoderRequestSyncPointFlags::DISCARD_INPUT,
             ),
             // A unit that showed a picture before the error has no frame.
             None => {
@@ -730,7 +748,6 @@ impl SplotDec {
         // failed unit of its record still gets the timestamp of the record.
         if let Some(state) = self.state().as_mut() {
             state.decoder.flush();
-            state.is_waiting = true;
         }
         self.release_frames(|_| true);
         // Each unit up to the next random access point can fail for the same reason, so only the
@@ -883,11 +900,9 @@ impl SplotDec {
             let mut state = self.state();
             let Some(state) = state.as_mut() else { return };
             let mut latency = duration.saturating_mul(u64::from(state.frame_delay - 1));
-            if let Some((newest, Some(newest_pts))) = state.newest
-                && let Some(time) = time
-            {
+            if let (Some(newest), Some(record), Some(time)) = (state.newest, state.record, time) {
                 let units = newest.wrapping_sub(unit_number(picture));
-                let held = newest_pts.saturating_sub(time);
+                let held = record.saturating_sub(time);
                 latency = latency.max(held.min(duration.saturating_mul(units.into())));
             }
             if latency <= state.latency {

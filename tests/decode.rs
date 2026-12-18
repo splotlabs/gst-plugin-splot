@@ -412,6 +412,44 @@ fn the_times_continue_after_a_damaged_unit() {
     }
 }
 
+#[test]
+fn a_discarded_unit_gives_its_record_the_timestamp() {
+    // With this property, the base class discards the units up to a random access point also at
+    // the start, after a flush and after a gap. The first unit of the record has the timestamp.
+    let units = units("syn-2seq-crop-intra-64x64.obu");
+    for before in ["start", "flush", "gap"] {
+        let mut harness = common::harness(
+            "splotdec threads=4 frame-delay=1 automatic-request-sync-points=true",
+            &format!("{UNITS},framerate=25/1"),
+        );
+        if before != "start" {
+            harness.push(input(&units[0], Some(0), None)).unwrap();
+            pull_all(&mut harness);
+        }
+        match before {
+            "flush" => {
+                harness.push_event(gst::event::FlushStart::new());
+                harness.push_event(gst::event::FlushStop::new(true));
+                harness.push_event(segment(gst::ClockTime::ZERO));
+            }
+            "gap" => {
+                let gap = gst::event::Gap::builder(FRAME)
+                    .gap_flags(gst::GapFlags::DATA)
+                    .build();
+                harness.push_event(gap);
+            }
+            _ => {}
+        }
+        let mut discarded = input(&units[1], Some(5), None);
+        let discarded_ref = discarded.get_mut().unwrap();
+        discarded_ref.set_flags(gst::BufferFlags::DELTA_UNIT);
+        harness.push(discarded).unwrap();
+        harness.push(input(&units[0], None, None)).unwrap();
+        harness.push(input(&units[1], None, None)).unwrap();
+        assert_eq!(frames(&pull_all(&mut harness)), [5, 6], "{before}");
+    }
+}
+
 /// The number of keyframe requests that went upstream.
 fn requests(harness: &mut Harness) -> usize {
     let events = std::iter::from_fn(|| harness.try_pull_upstream_event());
@@ -539,6 +577,17 @@ fn an_own_timestamp_can_repeat_the_start_of_the_segment() {
             "",
             vec![(one, None, None), (one, None, None), (one, Some(0), frame)],
             vec![None, None, Some(0)],
+        ),
+        // The duration of the first unit gives the time of the second one, but not of the others.
+        (
+            "",
+            vec![
+                (one, None, frame),
+                (one, None, None),
+                (one, None, None),
+                (one, None, None),
+            ],
+            vec![Some(0), Some(1), None, None],
         ),
         (
             ",framerate=25/1",
@@ -722,29 +771,43 @@ fn a_new_segment_starts_new_timestamps() {
     let output = pull_all(&mut harness);
     assert_eq!(frames(&output), [125, 125, 25, 25, 2, 2, 2, 2]);
 
-    // The new segment starts with a unit that has no timestamp and no duration. In the second
-    // stream, the decoder shows the units 2, 3 and 4 in the order 3, 4, 2, and then the unit 1.
+    // Without a frame rate, a late picture has a time only when the new segment has one. The
+    // decoder shows the units 2, 3 and 4 of the second stream in the order 3, 4, 2, and then the
+    // late unit 1.
     let frame = Some(FRAME);
     let held = common::units("syn-scaled-random-420-10bit-200x150-q200.ivf");
     for (old, new, expected) in [
         (
-            [&units[0], &units[1]],
-            vec![(&units[0], None)],
-            vec![Some(125), Some(125), Some(126), None, Some(25), None],
+            vec![(&units[0], Some(125)), (&units[1], Some(126))],
+            vec![(&units[0], None, None)],
+            vec![Some(125), Some(125), Some(126), None, None, None],
         ),
         (
-            [&held[0], &held[1]],
-            vec![(&held[2], None), (&held[3], frame), (&held[4], frame)],
+            vec![(&held[0], Some(125)), (&held[1], Some(126))],
+            vec![
+                (&held[2], None, None),
+                (&held[3], None, frame),
+                (&held[4], None, frame),
+            ],
             vec![Some(125), Some(25), Some(26), Some(27), Some(27)],
+        ),
+        (
+            vec![(&held[0], None), (&held[1], None)],
+            vec![
+                (&held[2], Some(27), None),
+                (&held[3], Some(25), None),
+                (&held[4], Some(26), None),
+            ],
+            vec![None, Some(25), Some(26), Some(27), Some(27)],
         ),
     ] {
         let mut harness = common::harness("splotdec threads=4 frame-delay=1", UNITS);
-        for (unit, pts) in old.into_iter().zip([125, 126]) {
-            harness.push(input(unit, Some(pts), None)).unwrap();
+        for (unit, pts) in old {
+            harness.push(input(unit, pts, None)).unwrap();
         }
         harness.push_event(segment(FRAME * 25));
-        for (unit, duration) in new {
-            harness.push(input(unit, None, duration)).unwrap();
+        for (unit, pts, duration) in new {
+            harness.push(input(unit, pts, duration)).unwrap();
         }
         harness.push_event(gst::event::Eos::new());
         let output = pull_all(&mut harness);
