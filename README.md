@@ -315,8 +315,11 @@ visible:
 ```bash
 cargo run --release --example measure -- test.ivf
 cargo run --release --example measure -- test.ivf --frame-delay 1
-cargo run --release --example measure -- test.ivf --encode 60
+cargo run --release --example measure -- tests/fixtures/syn-frame-sef-families-64x64.ivf --encode 60
 ```
+
+`test.ivf` is the file from [Use](#use). `--encode` needs 8-bit 4:2:0 video with a width that 8
+divides, so its command uses another test stream.
 
 The comment at the start of the file describes the paths and the values. Close other programs
 first, and compare only values from the same run.
