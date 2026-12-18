@@ -418,6 +418,11 @@ impl VideoDecoderImpl for SplotDec {
             }
             gst::EventType::FlushStop => {
                 self.set_pool_flushing(|output| output.is_flushing = false);
+                // The base class also forgets its errors and its keyframe request.
+                if let Some(state) = self.state().as_mut() {
+                    state.has_failed = false;
+                    state.is_sync_due = false;
+                }
             }
             _ => {}
         }

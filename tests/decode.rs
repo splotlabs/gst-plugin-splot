@@ -390,6 +390,32 @@ fn damage_after_a_picture_gives_one_keyframe_request() {
 }
 
 #[test]
+fn a_flush_cancels_the_keyframe_request_of_the_next_unit() {
+    let complete = units("syn-xlayer-independent-reset-8bit.obu");
+    let mut damaged = complete[1].clone();
+    let end = damaged.len();
+    for byte in &mut damaged[end - 20..] {
+        *byte ^= 0xff;
+    }
+    for is_flushed in [false, true] {
+        let mut harness = decoder(1);
+        harness.push(timed_buffer(&complete[0], 0)).unwrap();
+        harness.push(timed_buffer(&damaged, 1)).unwrap();
+        if is_flushed {
+            harness.push_event(gst::event::FlushStart::new());
+            harness.push_event(gst::event::FlushStop::new(true));
+            harness.push_event(segment(gst::ClockTime::ZERO));
+        }
+        harness.push(timed_buffer(&complete[0], 2)).unwrap();
+        let mut requests = 0;
+        while let Some(event) = harness.try_pull_upstream_event() {
+            requests += usize::from(gst_video::ForceKeyUnitEvent::is(&event));
+        }
+        assert_eq!(requests, usize::from(!is_flushed), "flushed: {is_flushed}");
+    }
+}
+
+#[test]
 fn the_units_up_to_a_random_access_point_count_as_one_error() {
     // Without DELTA_UNIT flags, each unit gets to the decoder, and only the first one is a random
     // access point. GStreamer 1.20 stops after 10 errors.
