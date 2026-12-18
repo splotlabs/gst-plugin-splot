@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GStreamer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      - name: Install Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Check the format
+        run: cargo fmt --check
+      - name: Check all features
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Check the default features and each feature alone
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --test features
+          for feature in parser decoder encoder validator; do
+            only=(--locked --no-default-features --features "$feature")
+            cargo clippy "${only[@]}" --all-targets -- -D warnings
+            cargo test "${only[@]}" --test features
+            cargo build "${only[@]}"
+            GST_PLUGIN_PATH_1_0="$PWD/target/debug" gst-inspect-1.0 splot
+          done
+      - name: Check that one function does not bring the others
+        run: |
+          excludes() {
+            tree="$(cargo tree --locked --edges normal --no-default-features --features "$1" --prefix none)"
+            for crate in "${@:2}"; do
+              if grep -q "^$crate " <<< "$tree"; then
+                echo "::error::The feature $1 brings $crate"
+                exit 1
+              fi
+            done
+          }
+          excludes parser splot-decode splot-encode splot-recon splot-validate
+          excludes decoder splot-encode splot-validate
+          excludes encoder splot-validate
+          excludes validator splot-decode splot-encode
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # A clean system shows that the packages of the guide are sufficient.
+          - os: ubuntu-22.04
+            container: ubuntu:22.04
+          - os: ubuntu-24.04
+            container: ubuntu:24.04
+          - os: macos-latest
+          - os: windows-latest
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GStreamer and rustup (Linux)
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          packages="$(sed -n 's/.*sudo apt install \([a-z0-9. -]*\).*/\1/p' README.md)"
+          # shellcheck disable=SC2086
+          apt-get install -y $packages
+          apt-get install -y curl
+          curl --fail --silent --show-error --location https://sh.rustup.rs |
+            sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install GStreamer (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pkgconf gstreamer
+      - name: Install GStreamer (Windows)
+        if: runner.os == 'Windows'
+        env:
+          VERSION: 1.28.9
+        run: |
+          file="gstreamer-1.0-msvc-x86_64-$VERSION.exe"
+          url="https://gstreamer.freedesktop.org/data/pkg/windows/$VERSION/msvc/$file"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --remote-name-all "$url" "$url.sha256sum"
+          sha256sum --check "$file.sha256sum"
+          MSYS2_ARG_CONV_EXCL='*' "./$file" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TYPE=full '/DIR=C:\gstreamer'
+          root="$(cygpath -m "$(dirname "$(dirname "$(find /c/gstreamer -name gst-inspect-1.0.exe | head -1)")")")"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$root/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Install Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Show the versions
+        run: |
+          gst-inspect-1.0 --version
+          rustc --version
+      - name: Test
+        timeout-minutes: 45
+        run: cargo test --all-features --locked --no-fail-fast
+      - name: Build
+        run: cargo build --release --all-features --locked
+      - name: Check the native dependencies
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ldd target/release/libgstsplot.so ;;
+            macOS) otool -L target/release/libgstsplot.dylib ;;
+            Windows) objdump -p target/release/gstsplot.dll | grep 'DLL Name' ;;
+          esac | tee dependencies.txt
+          ! grep 'not found' dependencies.txt
+      - name: Check the installed plugin
+        timeout-minutes: 15
+        run: scripts/check-installed.sh target/release validator
