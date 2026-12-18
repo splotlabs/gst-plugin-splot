@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 520" role="img" aria-labelledby="t d">
+  <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+  <!-- SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com> -->
+  <title id="t">gst-plugin-splot</title>
+  <desc id="d">gst-plugin-splot: parse, decode, encode and validate AV2 video in a GStreamer pipeline.</desc>
+  <defs>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5ee7ff"/>
+      <stop offset="0.45" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#ff7ab6"/>
+    </linearGradient>
+    <radialGradient id="glowA"><stop offset="0" stop-color="#6d5dfc" stop-opacity="0.55"/><stop offset="1" stop-color="#6d5dfc" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glowB"><stop offset="0" stop-color="#ff5fa2" stop-opacity="0.38"/><stop offset="1" stop-color="#ff5fa2" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glowC"><stop offset="0" stop-color="#22d3ee" stop-opacity="0.35"/><stop offset="1" stop-color="#22d3ee" stop-opacity="0"/></radialGradient>
+    <clipPath id="card"><rect width="1280" height="520" rx="32"/></clipPath>
+    <style>
+      .drift-a { animation: a 14s ease-in-out infinite alternate; }
+      .drift-b { animation: b 18s ease-in-out infinite alternate; }
+      .drift-c { animation: c 16s ease-in-out infinite alternate; }
+      @keyframes a { to { transform: translate(140px, 40px); } }
+      @keyframes b { to { transform: translate(-160px, -30px); } }
+      @keyframes c { to { transform: translate(80px, -60px); } }
+      @media (prefers-reduced-motion: reduce) { .drift-a, .drift-b, .drift-c { animation: none; } }
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", Arial, sans-serif; }
+      .pipe text { font-family: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size: 22px; text-anchor: middle; }
+      .pipe rect { fill: #ffffff; fill-opacity: 0.06; stroke: #ffffff; stroke-opacity: 0.16; stroke-width: 1.5; }
+      .pipe .ours { fill-opacity: 0.1; stroke: url(#word); stroke-opacity: 1; }
+    </style>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect width="1280" height="520" fill="#05050a"/>
+    <circle class="drift-a" cx="360" cy="200" r="380" fill="url(#glowA)"/>
+    <circle class="drift-b" cx="980" cy="330" r="360" fill="url(#glowB)"/>
+    <circle class="drift-c" cx="700" cy="520" r="320" fill="url(#glowC)"/>
+    <text x="640" y="232" text-anchor="middle" font-size="184" font-weight="700" letter-spacing="-8" fill="url(#word)">splot</text>
+    <text x="640" y="310" text-anchor="middle" font-size="40" font-weight="600" letter-spacing="-0.5" fill="#f5f5f7">AV2. In your GStreamer pipeline.</text>
+    <!-- textLength keeps each name inside its box with any monospace font. -->
+    <g class="pipe">
+      <rect x="235" y="368" width="136" height="50" rx="25"/>
+      <text x="303" y="400" textLength="92" fill="#a1a1aa">filesrc</text>
+      <text x="393" y="400" fill="#71717a">!</text>
+      <rect class="ours" x="415" y="368" width="176" height="50" rx="25"/>
+      <text x="503" y="400" textLength="132" fill="#f5f5f7">splotparse</text>
+      <text x="613" y="400" fill="#71717a">!</text>
+      <rect class="ours" x="635" y="368" width="150" height="50" rx="25"/>
+      <text x="710" y="400" textLength="106" fill="#f5f5f7">splotdec</text>
+      <text x="807" y="400" fill="#71717a">!</text>
+      <rect x="829" y="368" width="216" height="50" rx="25"/>
+      <text x="937" y="400" textLength="172" fill="#a1a1aa">autovideosink</text>
+    </g>
+  </g>
+</svg>
