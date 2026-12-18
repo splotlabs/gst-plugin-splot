@@ -182,7 +182,8 @@ GRAY10_LE32 for 10-bit video.
   early.
 - After a damaged unit the decoder posts a warning, continues at the next random access point and
   asks for a keyframe. The units that it has in work at that time are lost. Until the next picture,
-  only the first unit that fails counts as an error for `max-errors`.
+  only the first unit that fails counts as an error for `max-errors`. When the random access point is
+  a later unit of an IVF record, its picture has the timestamp of the record.
 - The decoder copies each picture into a buffer of the next element. This also applies when that
   element keeps the buffer after the decoder stops.
 - The caps do not contain HDR metadata or the scan type.
