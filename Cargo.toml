@@ -74,6 +74,13 @@ doc_markdown = "allow"
 lto = "thin"
 codegen-units = 1
 
+# CI builds this profile in place of `release`. A cache keeps the builds of its dependencies, but
+# not the result of the link-time optimization.
+[profile.ci-release]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 # The codec is too slow without optimization, and its worker stacks are too small for it.
 [profile.dev.package."*"]
 opt-level = 2

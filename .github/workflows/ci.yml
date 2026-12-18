@@ -34,6 +34,28 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
       - name: Install Rust
         run: rustup show active-toolchain || rustup toolchain install
+      # The link paths of Homebrew contain version numbers, so they are part of the cache key.
+      - &versions
+        name: Show the versions
+        run: |
+          mkdir -p target
+          {
+            gst-inspect-1.0 --version
+            pkg-config --libs gstreamer-video-1.0 gstreamer-app-1.0 gstreamer-check-1.0
+            rustc --version --verbose
+          } > target/versions.txt
+          cat target/versions.txt
+      # The dependencies take most of the build time. They change only with the files of the key.
+      - &builds
+        name: Reuse the builds of the dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/*/build/*
+            !target/*/build/gst-plugin-splot
+          key: >-
+            builds-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('target/versions.txt',
+            'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.github/workflows/ci.yml') }}
       - name: Check the format
         run: cargo fmt --check
       - name: Check all features
@@ -97,7 +119,7 @@ jobs:
           packages="$(sed -n 's/.*sudo apt install \([a-z0-9. -]*\).*/\1/p' README.md)"
           # shellcheck disable=SC2086
           apt-get install -y $packages
-          apt-get install -y curl
+          apt-get install -y curl zstd
           curl --fail --silent --show-error --location https://sh.rustup.rs |
             sh -s -- -y --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -120,23 +142,21 @@ jobs:
           echo "PKG_CONFIG_PATH=$root/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Install Rust
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Show the versions
-        run: |
-          gst-inspect-1.0 --version
-          rustc --version
+      - *versions
+      - *builds
       - name: Test
         timeout-minutes: 45
         run: cargo test --all-features --locked --no-fail-fast
       - name: Build
-        run: cargo build --release --all-features --locked
+        run: cargo build --profile ci-release --all-features --locked
       - name: Check the native dependencies
         run: |
           case "$RUNNER_OS" in
-            Linux) ldd target/release/libgstsplot.so ;;
-            macOS) otool -L target/release/libgstsplot.dylib ;;
-            Windows) objdump -p target/release/gstsplot.dll | grep 'DLL Name' ;;
+            Linux) ldd target/ci-release/libgstsplot.so ;;
+            macOS) otool -L target/ci-release/libgstsplot.dylib ;;
+            Windows) objdump -p target/ci-release/gstsplot.dll | grep 'DLL Name' ;;
           esac | tee dependencies.txt
           ! grep 'not found' dependencies.txt
       - name: Check the installed plugin
         timeout-minutes: 15
-        run: scripts/check-installed.sh target/release validator
+        run: scripts/check-installed.sh target/ci-release validator
