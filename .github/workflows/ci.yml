@@ -34,28 +34,39 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
       - name: Install Rust
         run: rustup show active-toolchain || rustup toolchain install
-      # The link paths of Homebrew contain version numbers, so they are part of the cache key.
       - &versions
         name: Show the versions
         run: |
           mkdir -p target
           {
             gst-inspect-1.0 --version
-            pkg-config --libs gstreamer-video-1.0 gstreamer-app-1.0 gstreamer-check-1.0
+            pkg-config --cflags --libs gstreamer-video-1.0 gstreamer-app-1.0 gstreamer-check-1.0
             rustc --version --verbose
           } > target/versions.txt
           cat target/versions.txt
       # The dependencies take most of the build time. They change only with the files of the key.
+      # The last part of the key is the GStreamer that they link.
       - &builds
         name: Reuse the builds of the dependencies
+        id: builds
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          KEY: >-
+            builds-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('Cargo.toml',
+            'Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
         with:
           path: |
             target/*/build/*
             !target/*/build/gst-plugin-splot
-          key: >-
-            builds-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('target/versions.txt',
-            'Cargo.toml', 'Cargo.lock', '.cargo/config.toml', '.github/workflows/ci.yml') }}
+          key: ${{ env.KEY }}-${{ hashFiles('target/versions.txt') }}
+          restore-keys: ${{ env.KEY }}-
+      # The -sys crates keep the link paths, and Homebrew has version numbers in them. Builds for
+      # another GStreamer have paths that do not exist here. Cargo then builds only these crates
+      # and the crates that use them again. The Splot crates stay.
+      - &links
+        name: Remove the link paths of another GStreamer
+        if: steps.builds.outputs.cache-hit != 'true'
+        run: rm -rf target/*/build/*-sys
       - name: Check the format
         run: cargo fmt --check
       - name: Check all features
@@ -144,6 +155,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - *versions
       - *builds
+      - *links
       - name: Test
         timeout-minutes: 45
         run: cargo test --all-features --locked --no-fail-fast
