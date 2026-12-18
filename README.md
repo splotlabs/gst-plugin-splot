@@ -1,19 +1,147 @@
-# gst-plugin-splot
+<p align="center">
+  <img src="./docs/assets/hero.svg" alt="gst-plugin-splot — AV2. In your GStreamer pipeline." width="100%">
+</p>
 
-AV2 video for GStreamer, built on the [Splot](https://github.com/splotlabs/splot) codec.
+<p align="center">
+  <b>AV2 for GStreamer.</b><br>
+  Elements that parse, decode, encode and validate the next-generation video codec.<br>
+  One plugin. Safe Rust. Built on <a href="https://github.com/splotlabs/splot">Splot</a>.
+</p>
 
-| Element | Function |
+<p align="center">
+  <a href="#play-instantly">Play</a> ·
+  <a href="#encode-in-one-element">Encode</a> ·
+  <a href="#validate-in-the-pipeline">Validate</a> ·
+  <a href="#embed-in-two-lines">Embed</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#five-elements-in-detail">Elements</a> ·
+  <a href="#for-developers">Developers</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/splotlabs/gst-plugin-splot/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/splotlabs/gst-plugin-splot/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://av2.aomedia.org/v1.0.0/index.html"><img alt="AV2 spec v1.0.0" src="https://img.shields.io/badge/AV2%20spec-v1.0.0-blueviolet"></a>
+  <a href="#build-from-source"><img alt="GStreamer 1.20 or later" src="https://img.shields.io/badge/GStreamer-1.20%2B-0891b2"></a>
+  <a href="./LICENSE.md"><img alt="License: PolyForm Noncommercial 1.0.0" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue"></a>
+</p>
+
+---
+
+## Three commands. Your first AV2 pipeline.
+
+```bash
+# Make it.
+gst-launch-1.0 videotestsrc num-buffers=60 ! \
+  video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! \
+  splotenc ! filesink location=test.av2
+
+# Decode it.
+gst-launch-1.0 filesrc location=test.av2 ! splotparse ! splotdec ! videoconvert ! autovideosink
+
+# Watch it.
+gst-play-1.0 test.av2
+```
+
+That is the whole loop: from raw video to an AV2 stream and back to your screen.
+[Build the plugin](#build-from-source) first.
+
+## Play. Instantly.
+
+The plugin has typefinders, so `decodebin` and `gst-play-1.0` play AV2 files without more
+configuration.
+
+```bash
+gst-play-1.0 test.av2
+gst-launch-1.0 filesrc location=test.av2 ! decodebin ! videoconvert ! autovideosink
+gst-discoverer-1.0 -v test.av2
+```
+
+The last command shows the properties of the file.
+
+Play an IVF file, here one of the test streams. It has 10-bit 4:2:2 video:
+
+```bash
+cp tests/fixtures/syn-tip-422-optflow-10bit-132x100-q160.ivf test.ivf
+gst-launch-1.0 filesrc location=test.ivf ! splotivfparse ! splotparse ! splotdec ! videoconvert ! autovideosink
+```
+
+- A computer without a display can use `fakesink` in place of `videoconvert ! autovideosink`, and
+  `gst-play-1.0 --videosink=fakesink`.
+- Before GStreamer 1.26, `decodebin3` can lose the end of a file, and the pipeline then does not
+  stop. `decodebin` does not have this defect.
+- For an IVF file, `gst-discoverer-1.0` shows `video/x-av2-ivf` as a video stream of size 0, and
+  the AV2 stream in it with the correct properties.
+
+## Encode. In one element.
+
+`splotenc` encodes raw video. You choose the trade-off:
+
+| You want | Use |
 | --- | --- |
-| `splotparse` | Finds the temporal units of a raw stream and describes the video in the caps |
-| `splotdec` | Decodes temporal units to raw video |
-| `splotenc` | Encodes raw video |
-| `splotivfparse` | Reads IVF files with AV2 video |
-| `splotvalidate` | Checks a stream against the AV2 specification and passes it on unchanged |
+| Constant quality | `rate-control=crf crf=20` (the default mode, 1 to 63, a higher value gives fewer bits) |
+| Constant quality below a bitrate | `rate-control=capped-crf crf=20 bitrate=4000` (kbit/s) |
+| A target bitrate | `rate-control=vbr bitrate=2000` (kbit/s) |
+| A constant bitrate | `rate-control=cbr bitrate=2000` (kbit/s) |
+| A constant quantizer | `rate-control=constant-qp qp=80` (0 is lossless) |
+| More speed | `preset=10` (0 is slowest and best, 10 is fastest) |
+| Low latency | `low-delay=true` (each unit goes out before the next picture arrives) |
+| Periodic keyframes | `keyframe-interval=60` (pictures) |
 
-The plugin also has typefinders, so `decodebin` and `gst-play-1.0` play AV2 files without more
-configuration. Splot and this plugin are pre-alpha software. Caps and properties can change.
+```bash
+gst-launch-1.0 videotestsrc num-buffers=60 ! \
+  video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! \
+  splotenc preset=10 rate-control=vbr bitrate=2000 ! filesink location=fast.av2
+```
 
-## Build
+Encode and decode without a file. The encoder gives complete temporal units, so a parser is not
+necessary:
+
+```bash
+gst-launch-1.0 videotestsrc num-buffers=60 ! \
+  video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! \
+  splotenc ! splotdec ! fakesink
+```
+
+[splotenc](#splotenc) has the formats, the other properties and the limits.
+
+## Validate. In the pipeline.
+
+`splotvalidate` checks a stream against the AV2 specification and passes it on unchanged. It runs
+the checks of `splot validate`. Build the plugin with the [`validator` feature](#features) to get
+this element.
+
+```bash
+gst-launch-1.0 -m filesrc location=test.av2 ! splotparse ! splotvalidate ! fakesink
+```
+
+`-m` prints the messages. Each finding has a stable rule name, a severity and a description. It
+can also have the section of the AV2 specification and a byte offset.
+
+Check the output of the encoder. The pipeline stops at the first error:
+
+```bash
+gst-launch-1.0 videotestsrc num-buffers=60 ! \
+  video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! \
+  splotenc ! splotvalidate fail-on-error=true ! fakesink
+```
+
+## Embed. In two lines.
+
+An application can link the elements. Add the plugin to `Cargo.toml`:
+
+```toml
+[dependencies]
+gst-plugin-splot = { git = "https://github.com/splotlabs/gst-plugin-splot", rev = "<commit>" }
+```
+
+Then register the elements:
+
+```rust
+gst::init()?;
+gstsplot::plugin_register_static()?;
+```
+
+## Build. From source.
 
 You need GStreamer 1.20 or later with its development files, a C linker, and
 [rustup](https://rustup.rs).
@@ -59,7 +187,7 @@ Splot are then not in the library.
 | `encoder` | `splotenc` |
 | `validator` | `splotvalidate` |
 
-## Install
+### Install
 
 Use the plugin from the build directory:
 
@@ -85,59 +213,15 @@ one user, copy the library into this directory:
 3. GStreamer remembers a plugin that did not load. `gst-inspect-1.0 -b` lists such plugins. Set
    `GST_REGISTRY` to the path of a new file to start with an empty registry.
 
-## Use
+## Five elements. In detail.
 
-Encode a file and play it:
-
-```bash
-gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! splotenc ! filesink location=test.av2
-gst-launch-1.0 filesrc location=test.av2 ! splotparse ! splotdec ! videoconvert ! autovideosink
-gst-play-1.0 test.av2
-```
-
-Encode and decode without a file. The encoder gives complete temporal units, so a parser is not
-necessary:
-
-```bash
-gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! splotenc ! splotdec ! fakesink
-```
-
-Play an IVF file, here one of the test streams:
-
-```bash
-cp tests/fixtures/syn-tip-422-optflow-10bit-132x100-q160.ivf test.ivf
-gst-launch-1.0 filesrc location=test.ivf ! splotivfparse ! splotparse ! splotdec ! videoconvert ! autovideosink
-```
-
-Let GStreamer find the elements, and show the properties of a file:
-
-```bash
-gst-launch-1.0 filesrc location=test.av2 ! decodebin ! videoconvert ! autovideosink
-gst-discoverer-1.0 -v test.av2
-```
-
-Before GStreamer 1.26, `decodebin3` can lose the end of a file, and the pipeline then does not
-stop. `decodebin` does not have this defect.
-
-For an IVF file, `gst-discoverer-1.0` shows `video/x-av2-ivf` as a video stream of size 0, and the
-AV2 stream in it with the correct properties.
-
-Check a stream (with the `validator` feature). `-m` prints the messages:
-
-```bash
-gst-launch-1.0 -m filesrc location=test.av2 ! splotparse ! splotvalidate ! fakesink
-```
-
-Check the output of the encoder. The pipeline stops at the first error:
-
-```bash
-gst-launch-1.0 videotestsrc num-buffers=60 ! video/x-raw,format=I420,width=640,height=360,framerate=30/1 ! splotenc ! splotvalidate fail-on-error=true ! fakesink
-```
-
-A computer without a display can use `fakesink` in place of `videoconvert ! autovideosink`, and
-`gst-play-1.0 --videosink=fakesink`.
-
-## Elements
+| Element | Function |
+| --- | --- |
+| `splotparse` | Finds the temporal units of a raw stream and describes the video in the caps |
+| `splotdec` | Decodes temporal units to raw video |
+| `splotenc` | Encodes raw video |
+| `splotivfparse` | Reads IVF files with AV2 video |
+| `splotvalidate` | Checks a stream against the AV2 specification and passes it on unchanged |
 
 `gst-inspect-1.0 <element>` describes all properties and caps. Set the properties before the
 element goes to `PAUSED`.
@@ -254,7 +338,7 @@ fields are:
 - After an error from `fail-on-error` the element accepts no data until a flush or a restart.
 - `splotparse` does not pass on an incomplete unit, so look also for its warning.
 
-## Caps
+### Caps
 
 No GStreamer release defines AV2 caps. These are conventions of this project, and an upstream
 definition will replace them:
@@ -269,21 +353,15 @@ definition will replace them:
 IVF files with other codecs keep `video/x-ivf` and the `ivfparse` element of GStreamer. This plugin
 drops `splotivfparse` when the oldest supported GStreamer release reads `AV02`.
 
-## Use in an application
+## Where it stands.
 
-An application can link the elements:
+Splot and this plugin are pre-alpha software. Caps and properties can change.
 
-```toml
-[dependencies]
-gst-plugin-splot = { git = "https://github.com/splotlabs/gst-plugin-splot", rev = "<commit>" }
-```
+## For developers.
 
-```rust
-gst::init()?;
-gstsplot::plugin_register_static()?;
-```
+[AGENTS.md](AGENTS.md) has the layout and the rules of the code.
 
-## Test
+### Test
 
 ```bash
 cargo fmt --check
@@ -318,8 +396,8 @@ cargo run --release --example measure -- test.ivf --frame-delay 1
 cargo run --release --example measure -- tests/fixtures/syn-frame-sef-families-64x64.ivf --encode 60
 ```
 
-`test.ivf` is the file from [Use](#use). `--encode` needs 8-bit 4:2:0 video with a width that 8
-divides, so its command uses another test stream.
+`test.ivf` is the file from [Play](#play-instantly). `--encode` needs 8-bit 4:2:0 video with a
+width that 8 divides, so its command uses another test stream.
 
 The comment at the start of the file describes the paths and the values. Close other programs
 first, and compare only values from the same run.
@@ -337,7 +415,7 @@ It changes no file, so the next command without `--config` uses the pinned revis
 the pin, change each `rev` in `Cargo.toml` to the same commit of Splot `main`, and run
 `cargo check --all-features`, which updates `Cargo.lock`.
 
-## License
+## License.
 
 [PolyForm Noncommercial 1.0.0](LICENSE.md). Uses outside that license, which includes typical
 commercial deployments, need a separate written license from Bartosz Tomczyk
