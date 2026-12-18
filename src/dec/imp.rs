@@ -82,8 +82,8 @@ struct State {
     has_failed: bool,
     /// The unit that failed had no frame, so the next unit asks for a keyframe.
     is_sync_due: bool,
-    /// The unit and the time of the recently shown units.
-    units: Vec<(u32, gst::ClockTime)>,
+    /// The unit and the time of the recently shown units, and whether their pictures have it.
+    units: Vec<(u32, gst::ClockTime, bool)>,
     /// The segment and the time of the latest picture that went to `finish_frame`.
     finished: Option<(u32, gst::ClockTime)>,
     /// The latest segment that has a picture with a time, and the highest of its times.
@@ -539,7 +539,8 @@ impl State {
         if last.unit != unit {
             last.unit = unit;
             let is_repeated = has_pts && last.has_pts && pts == last.pts;
-            let is_given = pts > last.pts || is_repeated;
+            // After a lost unit, the timestamp of the record can be the time of the last picture.
+            let is_given = pts > last.pts && (has_pts || pts > last.time) || is_repeated;
             // Only a timestamp that gave the time can repeat.
             last.has_pts = has_pts && is_given || is_start && last.has_pts;
             last.time = if is_given {
@@ -554,7 +555,7 @@ impl State {
         // A layer that was not in the units before this one has an earlier time. Another layer can
         // have shown later units since it showed this one.
         let layers = self.shown.iter().filter(|shown| shown.unit == unit);
-        let known = self.units.iter().filter(|known| known.0 == unit);
+        let known = self.units.iter().find(|known| known.0 == unit).copied();
         let time = layers
             .map(|shown| shown.time)
             .chain(known.map(|known| known.1))
@@ -566,13 +567,28 @@ impl State {
         let held = self.frame_delay + MAX_HELD_UNITS;
         self.units
             .retain(|known| known.0 != unit && newest.wrapping_sub(known.0) <= held);
-        self.units.push((unit, time));
         // Without timestamps and durations, all pictures would have the same time.
-        if is_start && duration.is_none() && time <= previous_time {
+        let is_later = time > previous_time && Some((segment, time)) > self.highest;
+        let has_time = known.map_or(!is_start || duration.is_some() || is_later, |known| known.2);
+        self.units.push((unit, time, has_time));
+        if !has_time {
             return None;
         }
         self.highest = self.highest.max(Some((segment, time)));
         Some(time)
+    }
+
+    /// Whether a picture of `segment` with `time` must not go to `finish_frame`. The base class
+    /// takes a time below the one of the previous frame as a reordered output, and it can guess an
+    /// unknown time. It then replaces the later times too.
+    fn is_behind(&self, segment: u32, time: Option<gst::ClockTime>) -> bool {
+        match time {
+            // Another layer can show a later unit first.
+            Some(time) => self
+                .finished
+                .is_some_and(|(last_segment, last)| segment <= last_segment && time < last),
+            None => self.shown.iter().any(|shown| shown.segment > segment),
+        }
     }
 
     /// The format of `picture`. The stream has priority over the caps from upstream.
@@ -782,17 +798,15 @@ impl SplotDec {
         };
         let segment =
             u32::try_from(picture.provenance().display.user_data >> 34).unwrap_or(u32::MAX);
-        let (time, finished) = match self.state().as_mut() {
-            Some(state) => (state.time(picture, duration), state.finished),
+        let (time, is_behind) = match self.state().as_mut() {
+            Some(state) => {
+                let time = state.time(picture, duration);
+                (time, state.is_behind(segment, time))
+            }
             None => return Err(gst::FlowError::Flushing),
         };
         self.update_latency(picture, time, duration.unwrap_or(caps::FALLBACK_PERIOD));
         let mut frame = obj.frame(unit_number(picture).cast_signed());
-        // The base class takes a time below the one of the previous frame as a reordered output,
-        // and then replaces the later times too. Another layer can show a later unit first.
-        let is_behind = time
-            .zip(finished)
-            .is_some_and(|(time, (last_segment, last))| segment <= last_segment && time < last);
         if is_behind && let Some(frame) = frame.take() {
             obj.release_frame(frame);
         }
