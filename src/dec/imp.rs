@@ -447,7 +447,6 @@ impl VideoDecoderImpl for SplotDec {
                         imp = self,
                         "Cannot show the pictures before the gap: {error}"
                     );
-                    return false;
                 }
                 let obj = self.obj();
                 // A GAP can also stay in the queue. Only a new sticky event means that
@@ -619,8 +618,8 @@ impl State {
     /// unknown time. It then replaces the later times too.
     fn is_behind(&self, segment: u32, time: Option<gst::ClockTime>) -> bool {
         // After a gap the base class can discard the first unit of the new segment. Then
-        // finish_frame would send its events before this picture of the previous segment.
-        if self.gap_segment == Some(segment) && segment < self.segment {
+        // finish_frame would send its events before this picture of an earlier segment.
+        if segment < self.segment && self.gap_segment.is_some_and(|gap| segment <= gap) {
             return true;
         }
         match time {
