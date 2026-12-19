@@ -76,6 +76,8 @@ struct State {
     shown: Vec<Shown>,
     /// The number of segments after the first one.
     segment: u32,
+    /// The output segment at the last GAP event.
+    gap_segment: Option<u32>,
     input: VideoCodecState<'static, Readable>,
     /// The format of the previous picture.
     output: Option<Output>,
@@ -334,6 +336,7 @@ impl VideoDecoderImpl for SplotDec {
             newest: None,
             shown: Vec::new(),
             segment: 0,
+            gap_segment: None,
             input: input.clone(),
             output: None,
             latency: gst::ClockTime::ZERO,
@@ -435,6 +438,35 @@ impl VideoDecoderImpl for SplotDec {
 
     fn sink_event(&self, event: gst::Event) -> bool {
         match event.type_() {
+            gst::EventType::Gap => {
+                // Older base classes forward the pending events immediately. First show all
+                // complete pictures, including the one that starts the previous segment.
+                if let Err(error) = self.drain() {
+                    gst::debug!(
+                        CAT,
+                        imp = self,
+                        "Cannot show the pictures before the gap: {error}"
+                    );
+                    return false;
+                }
+                let obj = self.obj();
+                // A GAP can also stay in the queue. Only a new sticky event means that
+                // the segment changed. Two segments can have the same start and sequence number.
+                let segment = || obj.src_pad().sticky_event::<gst::event::Segment>(0);
+                let before = segment();
+                let accepted = self.parent_sink_event(event);
+                let after = segment();
+                if let Some(after) = after
+                    && let Some(state) = self.state().as_mut()
+                {
+                    state.gap_segment = if before.is_none_or(|old| old.as_ptr() != after.as_ptr()) {
+                        Some(state.segment)
+                    } else {
+                        state.latest_segment()
+                    };
+                }
+                return accepted;
+            }
             gst::EventType::FlushStart => {
                 self.set_pool_flushing(|output| output.is_flushing = true);
             }
@@ -490,6 +522,14 @@ impl State {
         }
     }
 
+    fn latest_segment(&self) -> Option<u32> {
+        self.shown
+            .iter()
+            .map(|shown| shown.segment)
+            .max()
+            .max(self.gap_segment)
+    }
+
     /// The presentation time of `picture`, which is the next one of its layer in display order.
     /// All layers of a unit have the same time.
     ///
@@ -507,7 +547,7 @@ impl State {
         let (has_pts, is_start) = (identity & 1 == 1, identity & 2 == 2);
         let segment = u32::try_from(identity >> 34).unwrap_or(u32::MAX);
         // The timestamp of an older segment is not valid in the new one.
-        let latest = self.shown.iter().map(|shown| shown.segment).max();
+        let latest = self.latest_segment();
         if let Some(latest) = latest.filter(|latest| *latest > segment) {
             return self
                 .highest
@@ -578,12 +618,17 @@ impl State {
     /// takes a time below the one of the previous frame as a reordered output, and it can guess an
     /// unknown time. It then replaces the later times too.
     fn is_behind(&self, segment: u32, time: Option<gst::ClockTime>) -> bool {
+        // After a gap the base class can discard the first unit of the new segment. Then
+        // finish_frame would send its events before this picture of the previous segment.
+        if self.gap_segment == Some(segment) && segment < self.segment {
+            return true;
+        }
         match time {
             // Another layer can show a later unit first.
             Some(time) => self
                 .finished
                 .is_some_and(|(last_segment, last)| segment <= last_segment && time < last),
-            None => self.shown.iter().any(|shown| shown.segment > segment),
+            None => self.latest_segment().is_some_and(|latest| latest > segment),
         }
     }
 
@@ -694,6 +739,7 @@ impl SplotDec {
             state.record = None;
             state.newest = None;
             state.shown.clear();
+            state.gap_segment = None;
             state.units.clear();
         }
     }
