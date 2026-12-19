@@ -822,6 +822,112 @@ fn latency(harness: &Harness) -> gst::ClockTime {
 }
 
 #[test]
+fn a_refused_picture_does_not_discard_the_gap() {
+    let mut harness = decoder(4);
+    let units = units("syn-frame-sef-families-64x64.ivf");
+    harness.push(timed_buffer(&units[0], 0)).unwrap();
+    let pad = harness.sinkpad().unwrap();
+    pad.add_probe(gst::PadProbeType::BUFFER, |_, info| {
+        info.take_buffer();
+        info.flow_res = Err(gst::FlowError::Error);
+        gst::PadProbeReturn::Handled
+    })
+    .unwrap();
+    assert!(harness.push_event(gst::event::Gap::new(FRAME, FRAME)));
+    let mut events = std::iter::from_fn(|| harness.try_pull_event());
+    assert!(events.any(|event| event.type_() == gst::EventType::Gap));
+}
+
+#[test]
+fn a_gap_does_not_move_an_old_timestamp_into_a_new_segment() {
+    let units = units("syn-scaled-random-420-10bit-200x150-q200.ivf");
+    for delay in [1, 4] {
+        // A missing unit makes the base class discard the next delta unit.
+        for discarded in [None, Some(2), Some(4)] {
+            let automatic = discarded.is_some();
+            let mut harness = harness(
+                &format!(
+                    "splotdec threads=4 frame-delay={delay} automatic-request-sync-points={automatic}"
+                ),
+                &format!("{UNITS},framerate=25/1"),
+            );
+            let (send, receive) = std::sync::mpsc::channel();
+            let mask = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
+            harness
+                .sinkpad()
+                .unwrap()
+                .add_probe(mask, move |_, info| {
+                    let item = match info.event().map(|event| event.view()) {
+                        Some(gst::EventView::Segment(event)) => {
+                            let segment = event.segment().downcast_ref::<gst::ClockTime>().unwrap();
+                            format!("segment {}", segment.start().unwrap() / FRAME)
+                        }
+                        Some(gst::EventView::Gap(_)) => "gap".into(),
+                        None => info
+                            .buffer()
+                            .unwrap()
+                            .pts()
+                            .map_or_else(|| "none".into(), |pts| (pts / FRAME).to_string()),
+                        _ => return gst::PadProbeReturn::Ok,
+                    };
+                    send.send(item).unwrap();
+                    gst::PadProbeReturn::Ok
+                })
+                .unwrap();
+            harness.push(timed_buffer(&units[0], 100)).unwrap();
+            harness.push(timed_buffer(&units[1], 104)).unwrap();
+            let start = if let Some(unit) = discarded {
+                let time = if unit == 4 {
+                    // Unit 1 stays in the decoder across two changes of segment.
+                    assert!(harness.push_event(segment(FRAME * 50)));
+                    harness.push(timed_buffer(&units[2], 52)).unwrap();
+                    harness.push(timed_buffer(&units[3], 50)).unwrap();
+                    51
+                } else {
+                    101
+                };
+                let gap = gst::event::Gap::builder(FRAME * time).gap_flags(gst::GapFlags::DATA);
+                assert!(harness.push_event(gap.build()));
+                assert!(harness.push_event(segment(FRAME * 25)));
+                let mut delta = timed_buffer(&units[unit], 25);
+                delta.make_mut().set_flags(gst::BufferFlags::DELTA_UNIT);
+                harness.push(delta).unwrap();
+                26
+            } else {
+                assert!(harness.push_event(segment(FRAME * 25)));
+                assert!(harness.push_event(gst::event::Gap::new(FRAME * 25, FRAME)));
+                25
+            };
+            for index in start..start + 3 {
+                harness.push(timed_buffer(&units[0], index)).unwrap();
+            }
+            assert!(harness.push_event(gst::event::Eos::new()));
+            let output: Vec<_> = receive.try_iter().collect();
+            // Older versions forward a GAP immediately. Newer versions can queue it.
+            let order = output.join(" ");
+            let valid = match discarded {
+                Some(4) => matches!(
+                    order.as_str(),
+                    "segment 0 100 segment 50 50 52 52 gap segment 25 26 27 28"
+                        | "segment 0 100 segment 50 50 gap 52 52 segment 25 26 27 28"
+                ),
+                Some(_) => matches!(
+                    order.as_str(),
+                    "segment 0 100 104 gap segment 25 26 27 28"
+                        | "segment 0 100 gap 104 segment 25 26 27 28"
+                ),
+                None => matches!(
+                    order.as_str(),
+                    "segment 0 100 104 segment 25 gap 25 26 27"
+                        | "segment 0 100 segment 25 gap none 25 26 27"
+                ),
+            };
+            assert!(valid, "delay {delay}, discarded {discarded:?}: {order}");
+        }
+    }
+}
+
+#[test]
 fn a_new_segment_starts_new_timestamps() {
     let units = units("syn-frame-sef-families-64x64.ivf");
     for frame_delay in [1, 3, 4] {
