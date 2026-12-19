@@ -34,6 +34,39 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
       - name: Install Rust
         run: rustup show active-toolchain || rustup toolchain install
+      - &versions
+        name: Show the versions
+        run: |
+          mkdir -p target
+          {
+            gst-inspect-1.0 --version
+            pkg-config --cflags --libs gstreamer-video-1.0 gstreamer-app-1.0 gstreamer-check-1.0
+            rustc --version --verbose
+          } > target/versions.txt
+          cat target/versions.txt
+      # The dependencies take most of the build time. They change only with the files of the key.
+      # The last part of the key is the GStreamer that they link.
+      - &builds
+        name: Reuse the builds of the dependencies
+        id: builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        env:
+          KEY: >-
+            builds-${{ github.job }}-${{ strategy.job-index }}-${{ hashFiles('Cargo.toml',
+            'Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
+        with:
+          path: |
+            target/*/build/*
+            !target/*/build/gst-plugin-splot
+          key: ${{ env.KEY }}-${{ hashFiles('target/versions.txt') }}
+          restore-keys: ${{ env.KEY }}-
+      # The -sys crates keep the link paths, and Homebrew has version numbers in them. Builds for
+      # another GStreamer have paths that do not exist here. Cargo then builds only these crates
+      # and the crates that use them again. The Splot crates stay.
+      - &links
+        name: Remove the link paths of another GStreamer
+        if: steps.builds.outputs.cache-hit != 'true'
+        run: rm -rf target/*/build/*-sys
       - name: Check the format
         run: cargo fmt --check
       - name: Check all features
@@ -97,7 +130,7 @@ jobs:
           packages="$(sed -n 's/.*sudo apt install \([a-z0-9. -]*\).*/\1/p' README.md)"
           # shellcheck disable=SC2086
           apt-get install -y $packages
-          apt-get install -y curl
+          apt-get install -y curl zstd
           curl --fail --silent --show-error --location https://sh.rustup.rs |
             sh -s -- -y --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -120,23 +153,22 @@ jobs:
           echo "PKG_CONFIG_PATH=$root/lib/pkgconfig" >> "$GITHUB_ENV"
       - name: Install Rust
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Show the versions
-        run: |
-          gst-inspect-1.0 --version
-          rustc --version
+      - *versions
+      - *builds
+      - *links
       - name: Test
         timeout-minutes: 45
         run: cargo test --all-features --locked --no-fail-fast
       - name: Build
-        run: cargo build --release --all-features --locked
+        run: cargo build --profile ci-release --all-features --locked
       - name: Check the native dependencies
         run: |
           case "$RUNNER_OS" in
-            Linux) ldd target/release/libgstsplot.so ;;
-            macOS) otool -L target/release/libgstsplot.dylib ;;
-            Windows) objdump -p target/release/gstsplot.dll | grep 'DLL Name' ;;
+            Linux) ldd target/ci-release/libgstsplot.so ;;
+            macOS) otool -L target/ci-release/libgstsplot.dylib ;;
+            Windows) objdump -p target/ci-release/gstsplot.dll | grep 'DLL Name' ;;
           esac | tee dependencies.txt
           ! grep 'not found' dependencies.txt
       - name: Check the installed plugin
         timeout-minutes: 15
-        run: scripts/check-installed.sh target/release validator
+        run: scripts/check-installed.sh target/ci-release validator

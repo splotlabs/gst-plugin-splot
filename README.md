@@ -382,6 +382,9 @@ CI runs these commands with Rust 1.100.0 and:
 | macOS, Arm | 1.28 (Homebrew) |
 | Windows, x86-64 | 1.28 (MSVC) |
 
+For the last command, CI builds the library with `--profile ci-release`. That profile is `release`
+without the link-time optimization, because a cache cannot keep the result of that optimization.
+
 CI does not test Linux on Arm, macOS on Intel, output on a display, or `gst-play-1.0`.
 
 ### Measure
