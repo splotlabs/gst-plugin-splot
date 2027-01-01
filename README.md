@@ -282,9 +282,10 @@ Accepts the formats of `splotdec`. Each output buffer is the temporal unit of on
   preset. `threads` does not change the output.
 - `rate-control` selects `constant-qp`, `crf`, `capped-crf`, `vbr` or `cbr`, and `qp`, `crf`,
   `bitrate`, `buffer` and `initial-buffer` are its values.
-- The encoder reads pictures in advance, and the latency query gives their number. `lookahead`
-  sets that number. A value below the mini-GOP size is an error. That size is 8, and less for
-  `low-delay` and for some presets with a bitrate.
+- The encoder reads pictures in advance, and the latency query gives the resulting delay.
+  `lookahead` sets the minimum number of pictures to read in advance; it increases latency only
+  when above what the encoder already buffers for its mini-GOPs and rate control. A value below the
+  mini-GOP size is an error. That size is 8 by default, and 1 for `low-delay`.
 - `low-delay=true` gives each unit before the next picture arrives. It does not permit a
   `lookahead` above 1.
 - `keyframe-interval` is the distance of the periodic keyframes. A `force-key-unit` event also

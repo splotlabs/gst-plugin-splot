@@ -29,7 +29,9 @@ pub fn reference_with(units: &[Vec<u8>], settings: &DecoderSettings) -> Vec<(u64
             picture
                 .decoded_frame()
                 .unwrap()
-                .for_each_visible_byte_chunk(|chunk| samples.extend_from_slice(chunk));
+                .for_each_visible_byte_chunk(picture.simd_backend(), |chunk| {
+                    samples.extend_from_slice(chunk);
+                });
             let shown = Shown {
                 width: picture.width().try_into().unwrap(),
                 height: picture.height().try_into().unwrap(),

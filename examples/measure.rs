@@ -361,7 +361,7 @@ impl Direct {
         if let Some(visit) = &mut self.visit {
             visit(&(self.run.shown.len() as u64).to_le_bytes());
             if let Some(frame) = picture.decoded_frame() {
-                frame.for_each_visible_byte_chunk(visit);
+                frame.for_each_visible_byte_chunk(picture.simd_backend(), visit);
             }
         }
         self.run.show();
