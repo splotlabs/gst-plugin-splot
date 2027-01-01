@@ -175,9 +175,10 @@ impl ObjectImpl for SplotEnc {
                 uint(
                     "lookahead",
                     "Lookahead",
-                    "Number of pictures that the encoder reads before it codes the first of them \
-                     (0 = the value of the preset). It sets the latency, and it must not be \
-                     less than the mini-GOP size, which is 8 for most settings",
+                    "Minimum number of pictures that the encoder reads before it codes the first \
+                     of them (0 = the value of the preset). It raises the latency only when above \
+                     what the encoder already buffers, and must not be less than the mini-GOP \
+                     size (8 by default, 1 with low-delay)",
                     0..=u8::MAX.into(),
                     defaults.lookahead,
                 ),

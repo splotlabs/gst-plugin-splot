@@ -431,15 +431,15 @@ fn a_key_unit_request_gives_a_keyframe() {
     let caps = raw_caps("I420", 64, 48);
     let info = info(&caps);
     // For a request without a time, the base class sends its event with the next keyframe that
-    // goes out. The first keyframe goes out with picture 7.
+    // goes out. The first keyframe goes out with picture 19.
     let now = Up::builder().build();
     let later = Up::builder().running_time(FRAME * 9).build();
     let from_source = Downstream::builder().running_time(FRAME * 9).build();
-    for (position, event) in [(9, now), (0, later), (9, from_source)] {
+    for (key, position, event) in [(21, 21, now), (9, 0, later), (9, 9, from_source)] {
         let mut harness = encoder("", &caps);
         let order = record(&harness);
         let mut pictures = Vec::new();
-        for index in 0..20 {
+        for index in 0..30 {
             if index == position {
                 assert!(if event.is_upstream() {
                     harness.push_upstream_event(event.clone())
@@ -453,14 +453,17 @@ fn a_key_unit_request_gives_a_keyframe() {
         }
         assert!(harness.push_event(gst::event::Eos::new()));
         let output = pull_all(&mut harness);
-        assert_same(&output, &reference(&config(64, 48), pictures, Some(9)));
+        assert_same(&output, &reference(&config(64, 48), pictures, Some(key)));
         let keys = output
             .iter()
             .filter(|buffer| !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT))
             .map(|buffer| buffer.pts().unwrap());
-        assert_eq!(keys.collect::<Vec<_>>(), [gst::ClockTime::ZERO, FRAME * 9]);
-        let mut expected: Vec<_> = (0..20).map(|index| format!("packet {index}")).collect();
-        expected.insert(9, "key unit".to_owned());
+        assert_eq!(
+            keys.collect::<Vec<_>>(),
+            [gst::ClockTime::ZERO, FRAME * key]
+        );
+        let mut expected: Vec<_> = (0..30).map(|index| format!("packet {index}")).collect();
+        expected.insert(usize::try_from(key).unwrap(), "key unit".to_owned());
         assert_eq!(*order.lock().unwrap(), expected);
     }
 }
@@ -518,7 +521,7 @@ fn unsupported_settings_fail_at_negotiation() {
 
 #[test]
 fn latency_is_the_delay_of_the_encoder() {
-    for (properties, frames) in [("", 7), ("lookahead=12", 11), ("low-delay=true", 0)] {
+    for (properties, frames) in [("", 19), ("lookahead=24", 23), ("low-delay=true", 0)] {
         let caps = raw_caps("I420", 64, 48);
         let info = info(&caps);
         let mut harness = encoder(properties, &caps);
@@ -530,7 +533,7 @@ fn latency_is_the_delay_of_the_encoder() {
         // The harness adds no latency.
         assert_eq!(minimum, FRAME * frames, "{properties}");
         let mut packets = 0;
-        for index in 0..20 {
+        for index in 0..30 {
             harness.push(picture(&info, index, 0).0).unwrap();
             for buffer in pull_all(&mut harness) {
                 let held = FRAME * index - buffer.pts().unwrap();
@@ -538,7 +541,7 @@ fn latency_is_the_delay_of_the_encoder() {
                 packets += 1;
             }
         }
-        assert!(packets >= 20 - frames, "{properties}: {packets}");
+        assert!(packets >= 30 - frames, "{properties}: {packets}");
     }
 
     // The maximum of a variable rate gives the shortest duration of a picture.
@@ -547,7 +550,7 @@ fn latency_is_the_delay_of_the_encoder() {
     let mut query = gst::query::Latency::new();
     let pad = harness.element().unwrap().static_pad("src").unwrap();
     assert!(pad.query(&mut query));
-    assert_eq!(query.result().1, gst::ClockTime::from_mseconds(700));
+    assert_eq!(query.result().1, gst::ClockTime::from_mseconds(1900));
 }
 
 #[test]
